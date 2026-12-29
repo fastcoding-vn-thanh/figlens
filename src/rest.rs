@@ -2126,25 +2126,32 @@ mod tests {
         ]);
         let (plain, variable) = (text(vec![]), text(vec![("fontVariations", axis(450.0))]));
         // An instance that sets its text in another font does not keep the main's axis either.
-        let swapped = object(vec![
-            ("type", K::Enum("NodeType", "INSTANCE")),
-            (
-                "symbolData",
-                object(vec![
-                    ("symbolID", guid(1, 1)),
-                    (
-                        "symbolOverrides",
-                        K::Array(vec![object(vec![
-                            (
-                                "guidPath",
-                                object(vec![("guids", K::Array(vec![guid(1, 3)]))]),
-                            ),
-                            ("fontName", font("Solid")),
-                        ])]),
-                    ),
-                ]),
-            ),
-        ]);
+        let instance = |main, path: Vec<K<'static>>, own| {
+            let mut row = vec![("guidPath", object(vec![("guids", K::Array(path))]))];
+            row.push(own);
+            object(vec![
+                ("type", K::Enum("NodeType", "INSTANCE")),
+                (
+                    "symbolData",
+                    object(vec![
+                        ("symbolID", main),
+                        ("symbolOverrides", K::Array(vec![object(row)])),
+                    ]),
+                ),
+            ])
+        };
+        let swapped = instance(guid(1, 1), vec![guid(1, 3)], ("fontName", font("Solid")));
+        // Nor the axis that an instance inside it sets.
+        let inner = instance(
+            guid(1, 1),
+            vec![guid(1, 2)],
+            ("fontVariations", axis(450.0)),
+        );
+        let nested = |own| instance(guid(3, 1), vec![guid(3, 2), guid(1, 2)], own);
+        let (kept, refonted) = (
+            nested(("fontSize", K::Float(9.0))),
+            nested(("fontName", font("Solid"))),
+        );
         let tree = Tree {
             nodes: HashMap::from([
                 ("1:1".into(), &main),
@@ -2152,8 +2159,15 @@ mod tests {
                 ("1:3".into(), &variable),
                 ("2:1".into(), &inst),
                 ("2:2".into(), &swapped),
+                ("3:1".into(), &main),
+                ("3:2".into(), &inner),
+                ("4:1".into(), &kept),
+                ("4:2".into(), &refonted),
             ]),
-            children: HashMap::from([("1:1".into(), vec!["1:2".into(), "1:3".into()])]),
+            children: HashMap::from([
+                ("1:1".into(), vec!["1:2".into(), "1:3".into()]),
+                ("3:1".into(), vec!["3:2".into()]),
+            ]),
             blobs: Vec::new(),
         };
         for (id, second) in [("1:1", 450), ("2:1", 450), ("2:2", 900)] {
@@ -2173,6 +2187,11 @@ mod tests {
                 .collect();
             // A range in another font does not take the weight axis of the text's own.
             assert_eq!(json!(weights), json!([[510, 900, 850], [second, 900, 850]]));
+        }
+        for (id, weight) in [("4:1", 450), ("4:2", 900)] {
+            let doc = nodes(&tree, id);
+            let text = &doc["document"]["children"][0]["children"][0];
+            assert_eq!(text["style"]["fontWeight"], weight, "{id}");
         }
     }
 
