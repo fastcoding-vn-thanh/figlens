@@ -682,6 +682,10 @@ impl Builder<'_, '_> {
         let (kiwi, kind, name, matrix) = match self.ex.nodes.get(id) {
             Some(e) => {
                 let mut k = object(to_json(self.tree.nodes[&e.source]));
+                // The main's axis values belong to the main's font.
+                if e.props.contains_key("fontName") {
+                    k.remove("fontVariations");
+                }
                 k.extend(e.props.clone());
                 // The text style wins over cached font fields, except on hidden sublayers,
                 // which keep their overridden values (checked against the plugin sweep).
@@ -2121,17 +2125,38 @@ mod tests {
             ("symbolData", object(vec![("symbolID", guid(1, 1))])),
         ]);
         let (plain, variable) = (text(vec![]), text(vec![("fontVariations", axis(450.0))]));
+        // An instance that sets its text in another font does not keep the main's axis either.
+        let swapped = object(vec![
+            ("type", K::Enum("NodeType", "INSTANCE")),
+            (
+                "symbolData",
+                object(vec![
+                    ("symbolID", guid(1, 1)),
+                    (
+                        "symbolOverrides",
+                        K::Array(vec![object(vec![
+                            (
+                                "guidPath",
+                                object(vec![("guids", K::Array(vec![guid(1, 3)]))]),
+                            ),
+                            ("fontName", font("Solid")),
+                        ])]),
+                    ),
+                ]),
+            ),
+        ]);
         let tree = Tree {
             nodes: HashMap::from([
                 ("1:1".into(), &main),
                 ("1:2".into(), &plain),
                 ("1:3".into(), &variable),
                 ("2:1".into(), &inst),
+                ("2:2".into(), &swapped),
             ]),
             children: HashMap::from([("1:1".into(), vec!["1:2".into(), "1:3".into()])]),
             blobs: Vec::new(),
         };
-        for id in ["1:1", "2:1"] {
+        for (id, second) in [("1:1", 450), ("2:1", 450), ("2:2", 900)] {
             let doc = nodes(&tree, id);
             let weights: Vec<_> = doc["document"]["children"]
                 .as_array()
@@ -2147,7 +2172,7 @@ mod tests {
                 })
                 .collect();
             // A range in another font does not take the weight axis of the text's own.
-            assert_eq!(json!(weights), json!([[510, 900, 850], [450, 900, 850]]));
+            assert_eq!(json!(weights), json!([[510, 900, 850], [second, 900, 850]]));
         }
     }
 
