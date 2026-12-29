@@ -1842,6 +1842,101 @@ fn only_vector_regions_a_geometry_paints_lend_their_images_and_paint_bindings() 
 }
 
 #[test]
+fn a_fill_style_reaches_through_the_used_text_ranges_and_painted_vector_regions() {
+    let row = |sid: u32, style: Option<K<'static>>, paints: Option<u32>| {
+        let mut fields = vec![("styleID", K::UInt(sid))];
+        fields.extend(style.map(|s| ("styleIdForFill", s)));
+        fields.extend(paints.map(|v| ("fillPaints", solid(v))));
+        obj(fields)
+    };
+    let local = |id: u32| Some(obj(vec![("guid", guid(id))]));
+    let unset = || {
+        let id = obj(vec![
+            ("sessionID", K::UInt(u32::MAX)),
+            ("localID", K::UInt(u32::MAX)),
+        ]);
+        Some(obj(vec![("guid", id)]))
+    };
+    let library = || {
+        let key = obj(vec![("key", K::String("brand".into()))]);
+        Some(obj(vec![("assetRef", key)]))
+    };
+    let table = || {
+        K::Array(vec![
+            row(1, local(11), None),
+            // Two rows of one styleID: the first that paints wins, here with its style.
+            row(2, None, None),
+            row(2, local(12), None),
+            row(2, local(13), Some(40)),
+            // Used by no range or region.
+            row(3, local(13), None),
+            // Detached from its style.
+            row(4, unset(), Some(40)),
+            row(5, library(), None),
+        ])
+    };
+    let used = || [1, 2, 4, 5].map(K::UInt).to_vec();
+    let text = obj(vec![
+        ("characterStyleIDs", K::Array(used())),
+        ("styleOverrideTable", table()),
+    ]);
+    let regions = used()
+        .into_iter()
+        .map(|s| obj(vec![("styleID", s)]))
+        .collect();
+    let message = obj(vec![(
+        "nodeChanges",
+        K::Array(vec![
+            node(0, None, "DOCUMENT", "Document", vec![]),
+            node(1, Some(0), "CANVAS", "Page", vec![]),
+            node(11, Some(1), "RECTANGLE", "Red", vec![]),
+            node(12, Some(1), "RECTANGLE", "Green", vec![]),
+            node(13, Some(1), "RECTANGLE", "Blue", vec![]),
+            node(40, Some(1), "VARIABLE", "Accent", vec![]),
+            node(2, Some(1), "TEXT", "Label", vec![("textData", text)]),
+            node(
+                3,
+                Some(1),
+                "VECTOR",
+                "Shape",
+                vec![
+                    ("vectorData", obj(vec![("styleOverrideTable", table())])),
+                    ("fillGeometry", K::Array(regions)),
+                ],
+            ),
+        ]),
+    )]);
+    let index = build(&Tree::new(&message), "0:0", bounds(WORK));
+    for (id, table) in [("0:2", "textData"), ("0:3", "vectorData")] {
+        let mut r = req(id);
+        r.outgoing = true;
+        r.relations = vec!["uses_style".into()];
+        let out = run(&index, &r).unwrap();
+        let edges: Vec<_> = out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let t = &e["target"];
+                let target = t["ref"]["nodeId"].as_str().or(t["resource"].as_str());
+                (target.unwrap_or("").to_owned(), e["evidence"].clone())
+            })
+            .collect();
+        let edge = |target: &str, i: usize| {
+            let evidence = format!("{table}.styleOverrideTable[{i}].styleIdForFill");
+            (target.to_owned(), json!(evidence))
+        };
+        assert_eq!(
+            edges,
+            [edge("0:11", 0), edge("0:12", 2), edge("StyleKey:brand", 6)]
+        );
+    }
+    let mut r = req("0:12");
+    r.relations = vec!["uses_style".into()];
+    assert_eq!(ids(&run(&index, &r).unwrap()), ["0:2", "0:3"]);
+}
+
+#[test]
 fn a_queried_definition_too_long_for_the_reply_is_a_budget_error() {
     let long = "v".repeat(crate::search::REPLY_BYTES + 1);
     let message = obj(vec![(

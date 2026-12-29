@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Extraction version: a stored generation built with another one is rebuilt. It also versions
 /// the stored fingerprints (`fingerprint`).
-pub(crate) const RELATIONS: &str = "relations-11";
+pub(crate) const RELATIONS: &str = "relations-12";
 /// Relations extracted, in key order; `LIBRARY` is stored apart and not listed here.
 pub(crate) const KINDS: [&str; 7] = [
     "binds_variable",
@@ -78,6 +78,8 @@ const FIELDS: [&str; 5] = [
 ];
 /// Fields whose `styleOverrideTable` holds per-range (text) or per-region (vector) paints.
 const STYLED: [&str; 2] = ["textData", "vectorData"];
+/// The fields of a style table row that say what it paints.
+const ROW_FILL: [&str; 2] = ["fillPaints", "styleIdForFill"];
 const STYLES: [&str; 5] = [
     "styleIdForText",
     "styleIdForFill",
@@ -296,8 +298,8 @@ pub(crate) fn extract(
     let mut fields = effective(tree, id, e, bounds, unread, false)?;
     // A text range row applies where a character uses its styleID. Its style reference is the
     // last row of that styleID, as in `rest::text_overrides`; its paints are the first row of
-    // that styleID with fill paints, as `render` draws them. Each row keeps only what it supplies
-    // and the rest are blanked in place, so every relation read from the rows keeps its index.
+    // that styleID with fill paints or a fill style, as `render` draws them. Each row keeps only
+    // what it supplies and the rest are blanked in place, so every relation read from the rows keeps its index.
     // Both passes are charged per row first.
     if let Some(text) = fields.get_mut("textData") {
         let uses = text["characterStyleIDs"].take();
@@ -317,7 +319,7 @@ pub(crate) fn extract(
                 .iter()
                 .map(|row| {
                     let sid = row["styleID"].as_u64();
-                    row["fillPaints"].is_array() && active(sid) && painted.insert(sid)
+                    paints_fill(tree, row) && active(sid) && painted.insert(sid)
                 })
                 .collect();
             let mut seen = BTreeSet::new();
@@ -327,16 +329,22 @@ pub(crate) fn extract(
                 match (last, paints) {
                     (true, true) => {}
                     (true, false) => {
-                        row.as_object_mut().map(|r| r.remove("fillPaints"));
+                        if let Some(r) = row.as_object_mut() {
+                            r.retain(|k, _| !ROW_FILL.contains(&k.as_str()));
+                        }
                     }
-                    (false, true) => *row = json!({"fillPaints": row["fillPaints"].take()}),
+                    (false, true) => {
+                        if let Some(r) = row.as_object_mut() {
+                            r.retain(|k, _| ROW_FILL.contains(&k.as_str()));
+                        }
+                    }
                     (false, false) => *row = Json::Null,
                 }
             }
         }
     }
     // A vector region row applies where a fill geometry paints its styleID; as in
-    // `render::region_fills`, the first row of one styleID that has fill paints wins.
+    // `render::region_fills`, the first row of one styleID with fill paints or a fill style wins.
     if let Some(vector) = fields.get_mut("vectorData") {
         let painted = vector["fillGeometryStyleIDs"].take();
         let painted = painted.as_array().map_or(&[][..], Vec::as_slice);
@@ -347,7 +355,7 @@ pub(crate) fn extract(
             let mut seen = BTreeSet::new();
             for row in table.iter_mut() {
                 let sid = row["styleID"].as_u64();
-                let used = row["fillPaints"].is_array()
+                let used = paints_fill(tree, row)
                     && sid.is_some_and(|sid| {
                         painted
                             .binary_search_by(|u| u.as_u64().cmp(&Some(sid)))
@@ -469,18 +477,28 @@ pub(crate) fn extract(
             }
         }
     }
-    let rows = fields
-        .get("textData")
-        .and_then(|t| t["styleOverrideTable"].as_array())
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(i, row)| {
-            Some((
-                row.get("styleIdForText")?,
-                format!("textData.styleOverrideTable[{i}].styleIdForText"),
-            ))
-        });
+    let rows = [
+        ("textData", "styleIdForText"),
+        ("textData", "styleIdForFill"),
+        ("vectorData", "styleIdForFill"),
+    ]
+    .into_iter()
+    .flat_map(|(table, key)| {
+        let rows = fields
+            .get(table)
+            .and_then(|t| t["styleOverrideTable"].as_array());
+        rows.into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(move |(i, row)| {
+                let r = row.get(key)?;
+                // A fill detached from its style keeps Figma's unset id.
+                let set = r["assetRef"]["key"].is_string()
+                    || crate::rest::node_guid(&r["guid"]).is_some();
+                (key == "styleIdForText" || set)
+                    .then(|| (r, format!("{table}.styleOverrideTable[{i}].{key}")))
+            })
+    });
     let top = STYLES
         .into_iter()
         .filter_map(|k| Some((fields.get(k)?, k.to_owned())));
@@ -673,6 +691,15 @@ fn alias_bytes(v: &Json, left: &mut usize) -> usize {
     }
 }
 
+/// Whether a style table row paints its range or region: with its own fill paints, or with a fill
+/// style's (`rest::Builder::apply_paint_styles`), beside which Figma may store none in the row.
+fn paints_fill(tree: &Tree, row: &Json) -> bool {
+    let style = &row["styleIdForFill"];
+    row["fillPaints"].is_array()
+        || style["assetRef"]["key"].is_string()
+        || crate::rest::guid(&style["guid"]).is_some_and(|g| tree.nodes.contains_key(&g))
+}
+
 /// Estimated bytes of the fill paints in `tables`' rows, walking at most `left`: a visit for
 /// each row, a blanked inactive one too, then its paints'. True when a row was left unwalked.
 fn row_paints(tables: [&[Json]; 2], left: &mut usize) -> (usize, bool) {
@@ -855,8 +882,8 @@ fn active(
     Some(json!(ids.flatten().collect::<BTreeSet<u64>>()))
 }
 
-/// Whether a stored field can yield an edge: a paint list (or text style table) with a bound
-/// color, gradient stop or image; any other field is kept whole. Skips converting the plain
+/// Whether a stored field can yield an edge: a paint list (or a style table) with a bound color,
+/// gradient stop or image; any other field is kept whole. Skips converting the plain
 /// paints most layers carry. Each paint and stop takes one of `left` visits; `None` when they
 /// run out first.
 fn linked(v: &kiwi_schema::Value, left: &mut usize) -> Option<bool> {
@@ -870,10 +897,11 @@ fn linked(v: &kiwi_schema::Value, left: &mut usize) -> Option<bool> {
     };
     for p in items {
         *left = left.checked_sub(1)?;
-        // A text style row links through its own style.
+        // A text or vector style row links through its own styles.
         if p.get("colorVar").is_some_and(alias)
             || matches!(p.get("type"), Some(Value::Enum(_, "IMAGE")))
             || p.get("styleIdForText").is_some()
+            || p.get("styleIdForFill").is_some()
         {
             return Some(true);
         }
@@ -904,6 +932,7 @@ fn linked_json(v: &Json, left: &mut usize) -> Option<bool> {
         if p["colorVar"]["dataType"] == "ALIAS"
             || p["type"] == "IMAGE"
             || p.get("styleIdForText").is_some()
+            || p.get("styleIdForFill").is_some()
         {
             return Some(true);
         }
