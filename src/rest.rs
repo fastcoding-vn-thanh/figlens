@@ -566,7 +566,17 @@ impl Builder<'_, '_> {
         else {
             return;
         };
-        for f in ["fontName", "fontSize", "letterSpacing", "lineHeight"] {
+        // The axis values belong to the font they were set on.
+        if style.get("fontName").is_some() {
+            k.remove("fontVariations");
+        }
+        for f in [
+            "fontName",
+            "fontVariations",
+            "fontSize",
+            "letterSpacing",
+            "lineHeight",
+        ] {
             if let Some(v) = style.get(f) {
                 k.insert(f.into(), scaled(f, to_json(v), scale));
             }
@@ -599,6 +609,7 @@ impl Builder<'_, '_> {
                 .and_then(Json::as_str)
                 .map(str::to_owned);
             if let Some(id) = &style {
+                merged.remove("fontVariations");
                 for (f, v) in object(to_json(self.tree.nodes[id.as_str()])) {
                     if !override_fields(&f).is_empty() {
                         set.extend(override_fields(&f));
@@ -606,6 +617,9 @@ impl Builder<'_, '_> {
                         merged.insert(f, v);
                     }
                 }
+            }
+            if fields.contains_key("fontName") {
+                merged.remove("fontVariations");
             }
             for (f, v) in fields {
                 set.extend(override_fields(f));
@@ -1381,6 +1395,7 @@ fn override_fields(kiwi: &str) -> &'static [&'static str] {
             "fontStyle",
             "fontWeight",
         ],
+        "fontVariations" => &["fontWeight"],
         "fontSize" => &LINE,
         "lineHeight" => &LINE[1..],
         "letterSpacing" => &["letterSpacing"],
@@ -1392,15 +1407,24 @@ fn override_fields(kiwi: &str) -> &'static [&'static str] {
     }
 }
 
-/// The weight `font` declares, as the text's own saved layout records it. An entry without a
-/// weight, or with 0, is skipped.
+/// The weight a text is set in: its variable font's weight axis, else the weight `font`
+/// declares, as the text's own saved layout records it. A missing weight, or 0, is skipped.
 fn declared_weight(k: &Obj, font: &Json) -> Option<u32> {
-    at(k, "derivedTextData")["fontMetaData"]
-        .as_array()?
-        .iter()
+    const WGHT: u64 = u32::from_be_bytes(*b"wght") as u64;
+    let axis = at(k, "fontVariations")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["axisTag"].as_u64() == Some(WGHT))
+        .filter_map(|v| v["value"].as_f64());
+    let layout = at(k, "derivedTextData")["fontMetaData"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|m| ["family", "style"].iter().all(|f| m["key"][f] == font[f]))
-        .filter_map(|m| m["fontWeight"].as_f64())
-        .map(|w| w as u32)
+        .filter_map(|m| m["fontWeight"].as_f64());
+    axis.chain(layout)
+        .map(|w| w.round() as u32)
         .find(|w| *w > 0)
 }
 
@@ -2025,6 +2049,106 @@ mod tests {
             600
         );
         assert_eq!(weight("Semi Bold", Json::Null), 600);
+    }
+
+    #[test]
+    fn a_range_and_an_instance_text_take_the_weights_their_layout_records() {
+        use kiwi_schema::Value as K;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let guid = |s, l| object(vec![("sessionID", K::UInt(s)), ("localID", K::UInt(l))]);
+        let font = |style: &'static str| {
+            object(vec![
+                ("family", K::String("Icons".into())),
+                ("style", K::String(style.into())),
+                ("postscript", K::String("".into())),
+            ])
+        };
+        let axis = |value| {
+            K::Array(vec![object(vec![
+                ("axisTag", K::UInt(u32::from_be_bytes(*b"wght"))),
+                ("value", K::Float(value)),
+            ])])
+        };
+        let recorded =
+            |style, weight| object(vec![("key", font(style)), ("fontWeight", K::Int(weight))]);
+        let range = |id, mut fields: Vec<(&'static str, K<'static>)>| {
+            fields.push(("styleID", K::UInt(id)));
+            object(fields)
+        };
+        let text = |own: Vec<(&'static str, K<'static>)>| {
+            let mut fields = vec![
+                ("type", K::Enum("NodeType", "TEXT")),
+                ("fontName", font("Medium")),
+                (
+                    "derivedTextData",
+                    object(vec![(
+                        "fontMetaData",
+                        K::Array(vec![recorded("Medium", 510), recorded("Solid", 900)]),
+                    )]),
+                ),
+                (
+                    "textData",
+                    object(vec![
+                        ("characters", K::String("abc".into())),
+                        (
+                            "characterStyleIDs",
+                            K::Array(vec![K::UInt(0), K::UInt(1), K::UInt(2)]),
+                        ),
+                        (
+                            "styleOverrideTable",
+                            K::Array(vec![
+                                range(1, vec![("fontName", font("Solid"))]),
+                                range(
+                                    2,
+                                    vec![
+                                        ("fontName", font("Solid")),
+                                        ("fontVariations", axis(850.0)),
+                                    ],
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ];
+            fields.extend(own);
+            object(fields)
+        };
+        let main = object(vec![("type", K::Enum("NodeType", "SYMBOL"))]);
+        let inst = object(vec![
+            ("type", K::Enum("NodeType", "INSTANCE")),
+            ("symbolData", object(vec![("symbolID", guid(1, 1))])),
+        ]);
+        let (plain, variable) = (text(vec![]), text(vec![("fontVariations", axis(450.0))]));
+        let tree = Tree {
+            nodes: HashMap::from([
+                ("1:1".into(), &main),
+                ("1:2".into(), &plain),
+                ("1:3".into(), &variable),
+                ("2:1".into(), &inst),
+            ]),
+            children: HashMap::from([("1:1".into(), vec!["1:2".into(), "1:3".into()])]),
+            blobs: Vec::new(),
+        };
+        for id in ["1:1", "2:1"] {
+            let doc = nodes(&tree, id);
+            let weights: Vec<_> = doc["document"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let ranges = &t["styleOverrideTable"];
+                    [
+                        &t["style"]["fontWeight"],
+                        &ranges["1"]["fontWeight"],
+                        &ranges["2"]["fontWeight"],
+                    ]
+                })
+                .collect();
+            // A range in another font does not take the weight axis of the text's own.
+            assert_eq!(json!(weights), json!([[510, 900, 850], [450, 900, 850]]));
+        }
     }
 
     #[test]
