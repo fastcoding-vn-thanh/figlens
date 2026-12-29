@@ -1646,3 +1646,24 @@ fn past_the_piece_limit_a_blended_layer_still_blends_inside_its_mask_or_clip() {
     let after = vec![blur.clone(), many(MAX_PIECES), group(inside(2), true)];
     assert_eq!(draw(after), [0; 3]);
 }
+
+#[test]
+fn an_image_only_a_vector_region_paints_is_loaded() {
+    let image = |hash: &str| serde_json::json!([{"type": "IMAGE", "image": {"hash": hash}}]);
+    let document = serde_json::json!({"type": "FRAME", "children": [{
+        "type": "VECTOR", "fills": [{"type": "IMAGE", "imageRef": "own"}],
+        "_r": {
+            "fillPaints": image("own"),
+            "fillGeometry": [{"styleID": 1}, {"styleID": 3}],
+            "vectorStyles": [
+                {"styleID": 1, "fillPaints": image("region")},
+                {"styleID": 1, "fillPaints": image("repeated")},
+                {"styleID": 2, "fillPaints": image("unused")},
+            ],
+        },
+    }]});
+    let mut refs = Vec::new();
+    collect_refs(&document, &mut refs);
+    refs.sort();
+    assert_eq!(refs, ["own", "region"]);
+}

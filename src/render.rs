@@ -106,7 +106,7 @@ pub(crate) fn find_mut<'j>(n: &'j mut Json, id: &str) -> Option<&'j mut Json> {
         .find_map(|c| find_mut(c, id))
 }
 
-/// The `images/<sha1>` bytes of every image fill under `document`, by imageRef.
+/// The `images/<sha1>` bytes of every image paint under `document`, by imageRef.
 pub(crate) fn images(
     fig: &Path,
     document: &Json,
@@ -142,6 +142,18 @@ fn collect_refs(v: &Json, out: &mut Vec<String>) {
                 && !out.iter().any(|x| x == r)
             {
                 out.push(r.to_owned());
+            }
+            // REST does not list a vector region's paints.
+            if o.get("_r").is_some_and(|r| r["vectorStyles"].is_array()) {
+                for (paints, _) in paint_lists(v) {
+                    for p in paints.as_array().into_iter().flatten() {
+                        if let Some(r) = p["image"]["hash"].as_str()
+                            && !out.iter().any(|x| x == r)
+                        {
+                            out.push(r.to_owned());
+                        }
+                    }
+                }
             }
             o.values().for_each(|x| collect_refs(x, out));
         }
