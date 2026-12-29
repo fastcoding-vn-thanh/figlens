@@ -873,6 +873,68 @@ pub fn export_area(n: &Json) -> Option<Rect> {
     Some([area[0] - pad, area[1] - pad, area[2] + pad, area[3] + pad])
 }
 
+/// Markup of one or more layers. A mask or a clip isolates its group, so a blended layer in it
+/// would blend with nothing: `parts` keeps such layers apart, for `within` to wrap each on its own.
+#[derive(Default)]
+struct Drawn {
+    svg: String,
+    /// The same drawing in order, as pieces with the blend mode of each blended layer that no
+    /// node isolates; `None` without such a layer.
+    parts: Option<Vec<(Option<String>, String)>>,
+}
+
+impl Drawn {
+    fn add(&mut self, svg: &str) {
+        self.svg += svg;
+        if let Some(parts) = self.parts.as_mut().filter(|_| !svg.is_empty()) {
+            match parts.last_mut() {
+                Some((None, last)) => last.push_str(svg),
+                _ => parts.push((None, svg.to_owned())),
+            }
+        }
+    }
+
+    fn push(&mut self, other: Drawn) {
+        let Some(pieces) = other.parts else {
+            return self.add(&other.svg);
+        };
+        if self.parts.is_none() {
+            let before = Some((None, self.svg.clone())).filter(|(_, svg)| !svg.is_empty());
+            self.parts = Some(before.into_iter().collect());
+        }
+        for (blend, svg) in pieces {
+            match blend {
+                None => self.add(&svg),
+                Some(_) => {
+                    self.svg += &svg;
+                    self.parts.get_or_insert_default().push((blend, svg));
+                }
+            }
+        }
+    }
+
+    /// The drawing in a group with `attrs`, which isolate it: a blended layer gets a group of its
+    /// own that carries its blend mode too, so it blends with what is behind the group.
+    fn within(self, attrs: &str) -> Drawn {
+        let Some(mut parts) = self.parts else {
+            let svg = format!("<g {attrs}>{}</g>", self.svg);
+            return Drawn { svg, parts: None };
+        };
+        for (blend, svg) in &mut parts {
+            let style = blend.as_deref().map(blend_style).unwrap_or_default();
+            *svg = format!("<g {attrs}{style}>{svg}</g>");
+        }
+        Drawn {
+            svg: parts.iter().map(|(_, svg)| svg.as_str()).collect(),
+            parts: Some(parts),
+        }
+    }
+}
+
+fn blend_style(mode: &str) -> String {
+    format!(" style=\"mix-blend-mode:{mode}\"")
+}
+
 /// Writes SVG for render-built nodes.
 pub struct Svg<'t, 'a> {
     tree: &'t Tree<'a>,
@@ -1119,7 +1181,7 @@ impl<'t, 'a> Svg<'t, 'a> {
         if has_background_blur(n) {
             self.behind = Some(Vec::new());
         }
-        let body = self.node(n);
+        let body = self.node(n).svg;
         let backdrop = match self.erase(0, None) {
             Some(m) => format!("<g mask=\"url(#{m})\">{}</g>", self.backdrop),
             None => std::mem::take(&mut self.backdrop),
@@ -1157,7 +1219,7 @@ impl<'t, 'a> Svg<'t, 'a> {
         (svg, self.dropped)
     }
 
-    fn node(&mut self, n: &Json) -> String {
+    fn node(&mut self, n: &Json) -> Drawn {
         let outer = self.unseen;
         self.unseen |= n["opacity"].as_f64() == Some(0.0);
         let body = self.draw(n);
@@ -1165,9 +1227,9 @@ impl<'t, 'a> Svg<'t, 'a> {
         body
     }
 
-    fn draw(&mut self, n: &Json) -> String {
+    fn draw(&mut self, n: &Json) -> Drawn {
         if n["visible"] == Json::Bool(false) || n["_r"].is_null() {
-            return String::new();
+            return Drawn::default();
         }
         let mut inner = self.background_blur(n).unwrap_or_default();
         let own_holes = self.holes.len();
@@ -1183,41 +1245,57 @@ impl<'t, 'a> Svg<'t, 'a> {
         };
         let fills = self.shared(fills);
         inner += &fills;
+        let mut kids = Drawn::default();
         // A boolean operation's children are its operands, already merged into its geometry.
         if n["type"] != "BOOLEAN_OPERATION" {
             let len = self.expanded_len(&fills);
             if let Some(b) = self.behind.as_mut() {
                 b.push((fills.clone(), len));
             }
-            let mut kids = String::new();
-            let mut masked: Option<String> = None;
+            // The mask in force, as a group's attributes, with what it holds so far.
+            let mut masked: Option<(String, Drawn)> = None;
             // Each drawn child with the holes cut before it.
             let mut drawn = Vec::new();
             for c in n["children"].as_array().into_iter().flatten() {
                 if c["isMask"] == Json::Bool(true) && c["visible"] != Json::Bool(false) {
-                    if let Some(m) = masked.take() {
-                        kids += &m;
-                        kids += "</g>";
+                    if let Some((mask, held)) = masked.take() {
+                        kids.push(held.within(&mask));
                     }
                     let id = self.id("m");
                     let alpha = c["maskType"] != "LUMINANCE";
                     let outer = std::mem::replace(&mut self.unseen, true);
-                    let body = self.node(c);
+                    let body = self.node(c).svg;
                     self.unseen = outer;
                     let _ = write!(
                         self.defs,
                         "<mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" x=\"-1e6\" y=\"-1e6\" width=\"2e6\" height=\"2e6\" style=\"mask-type:{}\">{body}</mask>",
                         if alpha { "alpha" } else { "luminance" }
                     );
-                    masked = Some(format!("<g mask=\"url(#{id})\">"));
+                    masked = Some((format!("mask=\"url(#{id})\""), Drawn::default()));
                     continue;
                 }
-                let body = self.node(c);
-                let body = self.shared(body);
+                let mut child = self.node(c);
                 // shortcut: a backdrop ignores ancestors' masks, clips, opacity and blend modes; add them when a design blurs through one.
                 if self.behind.is_some() {
-                    drawn.push((body.clone(), self.holes.len(), render_bounds(c)));
-                    let plain = self.without_blurs(&body);
+                    // Pieces are shared apart, so that a mask or clip further out can still wrap each.
+                    let mut parts = child.parts.take().unwrap_or_default();
+                    let whole = parts.is_empty();
+                    if whole {
+                        parts.push((None, std::mem::take(&mut child.svg)));
+                    }
+                    for (blend, svg) in &mut parts {
+                        *svg = self.shared(std::mem::take(svg));
+                        let cut = (
+                            svg.clone(),
+                            self.holes.len(),
+                            render_bounds(c),
+                            blend.clone(),
+                        );
+                        drawn.push(cut);
+                    }
+                    child.svg = parts.iter().map(|(_, svg)| svg.as_str()).collect();
+                    child.parts = (!whole).then_some(parts);
+                    let plain = self.without_blurs(&child.svg);
                     let len = self.expanded_len(&plain);
                     if let Some(level) = self.behind.as_mut().and_then(|b| b.last_mut()) {
                         level.0 += &plain;
@@ -1225,35 +1303,38 @@ impl<'t, 'a> Svg<'t, 'a> {
                     }
                 }
                 match masked.as_mut() {
-                    Some(m) => m.push_str(&body),
-                    None => kids += &body,
+                    Some((_, held)) => held.push(child),
+                    None => kids.push(child),
                 }
             }
             if let Some(b) = self.behind.as_mut() {
                 b.pop();
             }
-            if let Some(m) = masked {
-                kids += &m;
-                kids += "</g>";
+            if let Some((mask, held)) = masked {
+                kids.push(held.within(&mask));
             }
             // Later blurs replace what they cover, here and in this node's own blur and fills.
             let mut cuts = std::collections::HashMap::new();
-            for (body, from, bounds) in drawn {
+            for (body, from, bounds, blend) in drawn {
                 let id = body
                     .strip_prefix("<use href=\"#")
                     .and_then(|b| b.strip_suffix("\"/>"));
-                if let (Some(id), Some(cut)) = (id, self.cut(&body, from, bounds)) {
+                if let (Some(id), Some(cut)) = (id, self.cut(&body, from, bounds, blend.as_deref()))
+                {
                     cuts.insert(id.to_string(), cut);
                 }
             }
             if !cuts.is_empty() {
-                kids = swap_refs(&kids, &cuts);
+                kids.svg = swap_refs(&kids.svg, &cuts);
+                for (_, svg) in kids.parts.iter_mut().flatten() {
+                    *svg = swap_refs(svg, &cuts);
+                }
             }
             // `inner` holds only this node's own blur and fills so far.
-            if let Some(cut) = self.cut(&inner, own_holes, render_bounds(n)) {
+            if let Some(cut) = self.cut(&inner, own_holes, render_bounds(n), None) {
                 inner = cut;
             }
-            if n["clipsContent"] == Json::Bool(true) && !kids.is_empty() {
+            if n["clipsContent"] == Json::Bool(true) && !kids.svg.is_empty() {
                 let id = self.id("c");
                 let s = size_of(r);
                 let d = path_d(&rect_segs(0.0, 0.0, s.x, s.y, radii(n)), mat(&r["m"]));
@@ -1261,56 +1342,39 @@ impl<'t, 'a> Svg<'t, 'a> {
                     self.defs,
                     "<clipPath id=\"{id}\"><path d=\"{d}\"/></clipPath>"
                 );
-                let _ = write!(inner, "<g clip-path=\"url(#{id})\">{kids}</g>");
-            } else {
-                inner += &kids;
+                kids = kids.within(&format!("clip-path=\"url(#{id})\""));
             }
         }
         if sets_edge {
             self.edge = None;
         }
-        inner += &self.strokes(n);
-        if inner.is_empty() {
-            return inner;
+        let mut out = Drawn {
+            svg: inner,
+            parts: None,
+        };
+        out.push(kids);
+        out.add(&self.strokes(n));
+        if out.svg.is_empty() {
+            return out;
         }
         let mut attrs = String::new();
         if let Some(o) = n["opacity"].as_f64() {
             let _ = write!(attrs, " opacity=\"{}\"", num(o));
         }
-        // Only the known modes: the enum's names come from the file's own schema, so an
-        // arbitrary one could break out of the attribute.
-        if let Some(b) = n["blendMode"].as_str().filter(|b| {
-            matches!(
-                *b,
-                "DARKEN"
-                    | "MULTIPLY"
-                    | "LINEAR_BURN"
-                    | "COLOR_BURN"
-                    | "LIGHTEN"
-                    | "SCREEN"
-                    | "LINEAR_DODGE"
-                    | "COLOR_DODGE"
-                    | "OVERLAY"
-                    | "SOFT_LIGHT"
-                    | "HARD_LIGHT"
-                    | "DIFFERENCE"
-                    | "EXCLUSION"
-                    | "HUE"
-                    | "SATURATION"
-                    | "COLOR"
-                    | "LUMINOSITY"
-            )
-        }) {
-            let _ = write!(
-                attrs,
-                " style=\"mix-blend-mode:{}\"",
-                b.to_lowercase().replace('_', "-")
-            );
-        }
+        let blend = blend_css(n);
+        attrs += &blend.as_deref().map(blend_style).unwrap_or_default();
         if let Some(f) = self.effects(n) {
             let _ = write!(attrs, " filter=\"url(#{f})\"");
         }
-        format!("<g{attrs}>{inner}</g>\n")
+        out.svg = format!("<g{attrs}>{}</g>\n", out.svg);
+        out.parts = match blend {
+            Some(_) => Some(vec![(blend, out.svg.clone())]),
+            // Opacity and effects isolate a node's layers, and so does blend mode Normal, which
+            // a container has instead of Pass through.
+            None if !attrs.is_empty() || n["blendMode"] == "NORMAL" => None,
+            None => out.parts,
+        };
+        out
     }
 
     /// Vector regions with their own fills (`vectorData.styleOverrideTable`), each path painted
@@ -1787,14 +1851,22 @@ impl<'t, 'a> Svg<'t, 'a> {
     }
 
     /// The shared `body` with later blurs' outlines cut out, or `None` when none overlap it.
-    /// Backdrops still see it uncut, as they see earlier blurs unblurred.
-    fn cut(&mut self, body: &str, from: usize, bounds: Option<Rect>) -> Option<String> {
+    /// Backdrops still see it uncut, as they see earlier blurs unblurred. The cut isolates the
+    /// body, so it carries the body's `blend` mode.
+    fn cut(
+        &mut self,
+        body: &str,
+        from: usize,
+        bounds: Option<Rect>,
+        blend: Option<&str>,
+    ) -> Option<String> {
         if body.is_empty() {
             return None;
         }
         let mask = self.erase(from, bounds)?;
         let plain = self.without_blurs(body);
-        let id = self.define(format!("<g mask=\"url(#{mask})\">{body}</g>"));
+        let style = blend.map(blend_style).unwrap_or_default();
+        let id = self.define(format!("<g mask=\"url(#{mask})\"{style}>{body}</g>"));
         self.plain.insert(id.clone(), plain);
         Some(format!("<use href=\"#{id}\"/>"))
     }
@@ -2285,6 +2357,36 @@ pub fn layout_bounds(n: &Json) -> Option<Rect> {
 /// Render bounds from a REST node (`absoluteRenderBounds`).
 pub fn render_bounds(n: &Json) -> Option<Rect> {
     rect_of(&n["absoluteRenderBounds"])
+}
+
+/// The CSS blend mode of a node that blends with its backdrop.
+fn blend_css(n: &Json) -> Option<String> {
+    // Only the known modes: the enum's names come from the file's own schema, so an
+    // arbitrary one could break out of the attribute.
+    let known = |b: &&str| {
+        matches!(
+            *b,
+            "DARKEN"
+                | "MULTIPLY"
+                | "LINEAR_BURN"
+                | "COLOR_BURN"
+                | "LIGHTEN"
+                | "SCREEN"
+                | "LINEAR_DODGE"
+                | "COLOR_DODGE"
+                | "OVERLAY"
+                | "SOFT_LIGHT"
+                | "HARD_LIGHT"
+                | "DIFFERENCE"
+                | "EXCLUSION"
+                | "HUE"
+                | "SATURATION"
+                | "COLOR"
+                | "LUMINOSITY"
+        )
+    };
+    let mode = n["blendMode"].as_str().filter(known)?;
+    Some(mode.to_lowercase().replace('_', "-"))
 }
 
 #[cfg(test)]

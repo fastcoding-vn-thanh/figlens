@@ -34,3 +34,4 @@ How figlens turns expanded nodes into SVG and raster images: text styles and gly
 Original-image reads enforce the shared per-image and per-scope [parsing budgets](parsing.md). These bound ZIP-decompressed source bytes, not decoded pixels or generated raster dimensions. Over-budget reads fail before output writing; ordinary image bytes and rendering remain unchanged below the limits.
 
 What the renderer reports as skipped or approximated, how `export`/bundle warnings carry it, and measuring a warned layer with `export --hide`: [render diagnostics](render-diagnostics.md), loaded with the `bundle` topic.
+- Blend modes in masks and clips (#268): SVG isolates a masked or clipped group, Figma does not, so each blended layer in one gets its own group with the mask or clip and the blend mode (`Drawn::within`), out to the first ancestor with opacity, effects or Normal. Checked 2026-12-29 on a drawn sample and 11 sections of one file: error there 92 → 0.6 of 255.

@@ -1266,3 +1266,94 @@ fn base64_pads_like_the_standard_alphabet() {
         ("TWFu".into(), "TWE=".into(), "TQ==".into())
     );
 }
+
+#[test]
+fn a_blended_layer_in_a_mask_or_a_clip_blends_with_what_is_behind() {
+    use serde_json::json;
+    let tree = Tree {
+        nodes: Default::default(),
+        children: Default::default(),
+        blobs: Vec::new(),
+    };
+    let node = |kind: &str, color: Option<[f64; 3]>, extra: Json| {
+        let fills = color
+            .map(|[r, g, b]| json!([{"type": "SOLID", "color": {"r": r, "g": g, "b": b, "a": 1}}]));
+        let mut n = json!({"id": "1:1", "type": kind, "blendMode": "PASS_THROUGH", "_r": {
+            "m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}, "fillPaints": fills,
+        }});
+        for (k, v) in extra.as_object().unwrap() {
+            n[k] = v.clone();
+        }
+        n
+    };
+    let (red, green, blue) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let mask = |kind: &str| {
+        node(
+            "RECTANGLE",
+            Some([1.0; 3]),
+            json!({"isMask": true, "maskType": kind}),
+        )
+    };
+    let multiply = || node("RECTANGLE", Some(green), json!({"blendMode": "MULTIPLY"}));
+    let group = |extra: Json, children: Vec<Json>| {
+        let mut g = node("GROUP", None, extra);
+        g["children"] = Json::Array(children);
+        g
+    };
+    let draw = |children: Vec<Json>| {
+        let mut all = vec![node("RECTANGLE", Some(red), json!({}))];
+        all.extend(children);
+        let frame = group(json!({"type": "FRAME"}), all);
+        let images = |_: &str| None;
+        let svg = Svg::new(&tree, &images).document(&frame, [0.0, 0.0, 10.0, 10.0], 1.0);
+        let p = pixmap(&svg).unwrap().pixel(5, 5).unwrap();
+        (svg, [p.red(), p.green(), p.blue(), p.alpha()])
+    };
+    let clip = || json!({"type": "FRAME", "clipsContent": true});
+    let solid = || node("RECTANGLE", Some(blue), json!({}));
+    let black = [0, 0, 0, 255];
+    // Green multiplied with the red behind is black; blended with an empty group it stays green.
+    for children in [
+        vec![mask("ALPHA"), multiply()],
+        vec![mask("LUMINANCE"), multiply()],
+        vec![mask("ALPHA"), group(json!({}), vec![multiply()])],
+        vec![group(clip(), vec![multiply()])],
+        vec![group(
+            clip(),
+            vec![mask("ALPHA"), group(clip(), vec![multiply()])],
+        )],
+        // Two under one mask, each over what the one before it left.
+        vec![mask("ALPHA"), multiply(), multiply()],
+    ] {
+        assert_eq!(draw(children).1, black);
+    }
+    // A background blur in the export shares each child's markup and cuts what it covers.
+    let blur = json!({"id": "1:9", "type": "RECTANGLE", "_r": {
+        "m": [1, 0, 0, 1, 0, 0], "size": {"x": 2, "y": 2}, "fb": {"x": 0, "y": 0, "width": 2, "height": 2},
+        "effects": [{"type": "BACKGROUND_BLUR", "visible": true, "radius": 1}],
+    }});
+    assert_eq!(draw(vec![mask("ALPHA"), multiply(), blur.clone()]).1, black);
+    assert_eq!(draw(vec![multiply(), blur.clone()]).1, black);
+    assert_eq!(
+        draw(vec![group(clip(), vec![multiply()]), blur.clone()]).1,
+        black
+    );
+    let nested = group(clip(), vec![group(json!({}), vec![solid(), multiply()])]);
+    assert_eq!(draw(vec![mask("ALPHA"), nested, blur]).1, black);
+    // The drawing order holds: blue is over the blended layer, then under it.
+    assert_eq!(
+        draw(vec![mask("ALPHA"), multiply(), solid()]).1,
+        [0, 0, 255, 255]
+    );
+    assert_eq!(draw(vec![mask("ALPHA"), solid(), multiply()]).1, black);
+    // A container that isolates its layers keeps them to itself.
+    let isolated = group(json!({"blendMode": "NORMAL"}), vec![multiply()]);
+    assert_eq!(draw(vec![mask("ALPHA"), isolated]).1, [0, 255, 0, 255]);
+    // Without a blended layer a mask stays one group.
+    let (svg, _) = draw(vec![
+        mask("ALPHA"),
+        solid(),
+        group(json!({}), vec![solid()]),
+    ]);
+    assert_eq!(svg.matches("<g mask=").count(), 1);
+}
