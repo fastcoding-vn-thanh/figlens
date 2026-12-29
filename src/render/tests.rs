@@ -1327,6 +1327,11 @@ fn a_blended_layer_in_a_mask_or_a_clip_blends_with_what_is_behind() {
     ] {
         assert_eq!(draw(children).1, black);
     }
+    // Under a half-transparent mask Figma draws half of the blended color.
+    let mut half = mask("ALPHA");
+    half["_r"]["fillPaints"][0]["opacity"] = json!(0.5);
+    let [r, g, b, a] = draw(vec![half, multiply()]).1;
+    assert!((127..=128).contains(&r) && [g, b, a] == [0, 0, 255]);
     // A background blur in the export shares each child's markup and cuts what it covers.
     let blur = json!({"id": "1:9", "type": "RECTANGLE", "_r": {
         "m": [1, 0, 0, 1, 0, 0], "size": {"x": 2, "y": 2}, "fb": {"x": 0, "y": 0, "width": 2, "height": 2},

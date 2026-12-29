@@ -915,6 +915,7 @@ impl Drawn {
 
     /// The drawing in a group with `attrs`, which isolate it: a blended layer gets a group of its
     /// own that carries its blend mode too, so it blends with what is behind the group.
+    // shortcut: Figma applies a mask once to the blended result, here each piece is masked, so where pieces overlap under a partly transparent mask what is below shows through; draw the group over a copy of its backdrop when a design needs it.
     fn within(self, attrs: &str) -> Drawn {
         let Some(mut parts) = self.parts else {
             let svg = format!("<g {attrs}>{}</g>", self.svg);
