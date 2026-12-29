@@ -824,6 +824,11 @@ impl Builder<'_, '_> {
         let shown = rendered
             && node["visible"] != json!(false)
             && kiwi.get("opacity").and_then(Json::as_f64) != Some(0.0);
+        // An open path has no inside: Figma draws its stroke centered whatever its alignment says.
+        // Decoding the outline is left out for a node nothing draws.
+        if (shown || self.render) && render::open_stroke(self.tree, &node) {
+            node["_r"]["strokeAlign"] = json!("CENTER");
+        }
         let base = shown
             .then(|| render::base_bounds(self.tree, &node))
             .flatten();
