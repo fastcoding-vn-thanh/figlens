@@ -609,7 +609,7 @@ fn per_side_strokes_draw_with_a_zero_stroke_weight_from_geometry_or_the_box() {
 }
 
 #[test]
-fn an_open_path_draws_its_inside_stroke_centered() {
+fn an_open_path_draws_its_aligned_stroke_centered() {
     use kiwi_schema::Value as K;
     use std::collections::HashMap;
     let object =
@@ -638,12 +638,12 @@ fn an_open_path_draws_its_inside_stroke_centered() {
         ("type", K::Enum("PaintType", "SOLID")),
         ("color", color),
     ]);
-    let vector = |(x, y): (f32, f32), fill: u32, stroke: u32| {
+    let vector = |align: &'static str, (x, y): (f32, f32), fill: u32, stroke: u32| {
         object(vec![
             ("type", K::Enum("NodeType", "VECTOR")),
             ("size", object(vec![("x", K::Float(x)), ("y", K::Float(y))])),
             ("strokeWeight", K::Float(4.0)),
-            ("strokeAlign", K::Enum("StrokeAlign", "INSIDE")),
+            ("strokeAlign", K::Enum("StrokeAlign", align)),
             ("strokePaints", K::Array(vec![paint.clone()])),
             ("fillGeometry", geometry(fill)),
             ("strokeGeometry", geometry(stroke)),
@@ -660,17 +660,31 @@ fn an_open_path_draws_its_inside_stroke_centered() {
         ),
         blob(&square, true),
         blob(&[(0., -4.), (16., -4.), (16., 4.), (0., 4.)], true),
+        blob(&[(0., 0.), (16., 0.), (16., 16.)], false),
+        blob(
+            &[
+                (0., -2.),
+                (18., -2.),
+                (18., 16.),
+                (14., 16.),
+                (14., 2.),
+                (0., 2.),
+            ],
+            true,
+        ),
     ];
-    let (line, diagonal, closed) = (
-        vector((16., 0.), 0, 1),
-        vector((16., 16.), 2, 3),
-        vector((16., 16.), 4, 5),
+    let (line, diagonal, closed, bent) = (
+        vector("INSIDE", (16., 0.), 0, 1),
+        vector("INSIDE", (16., 16.), 2, 3),
+        vector("INSIDE", (16., 16.), 4, 5),
+        vector("OUTSIDE", (16., 16.), 6, 7),
     );
     let tree = Tree {
         nodes: HashMap::from([
             ("1:1".into(), &line),
             ("1:2".into(), &diagonal),
             ("1:3".into(), &closed),
+            ("1:4".into(), &bent),
         ]),
         children: HashMap::new(),
         blobs: blobs.iter().collect(),
@@ -679,8 +693,11 @@ fn an_open_path_draws_its_inside_stroke_centered() {
     let alpha = |id: &str, area: Rect, x: u32, y: u32| {
         let doc = crate::rest::render_nodes(&tree, id);
         let n = &doc["document"];
-        assert_eq!(n["strokeAlign"], "INSIDE", "REST keeps the stored value");
+        let stored = if id == "1:4" { "OUTSIDE" } else { "INSIDE" };
+        assert_eq!(n["strokeAlign"], stored, "REST keeps the stored value");
         assert_eq!(render_bounds(n), Some(area));
+        let rest = &crate::rest::nodes(&tree, id)["document"]["absoluteRenderBounds"];
+        assert_eq!(*rest, n["absoluteRenderBounds"]);
         let svg = Svg::new(&tree, &images).document(n, area, 1.0);
         pixmap(&svg).unwrap().pixel(x, y).unwrap().alpha()
     };
@@ -689,6 +706,8 @@ fn an_open_path_draws_its_inside_stroke_centered() {
     let slanted = [-1.5, -1.5, 17.5, 17.5];
     assert_eq!(alpha("1:2", slanted, 9, 9), 255);
     assert_eq!(alpha("1:2", slanted, 16, 2), 0);
+    // The half of the stroke on the inner side of the bend is drawn too.
+    assert_eq!(alpha("1:4", [0.0, -2.0, 18.0, 16.0], 8, 3), 255);
     // A closed path still keeps only the part of the stroke inside it.
     assert_eq!(alpha("1:3", [0.0, 0.0, 16.0, 4.0], 8, 1), 255);
 }
