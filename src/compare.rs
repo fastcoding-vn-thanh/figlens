@@ -474,7 +474,7 @@ mod tests {
         use serde_json::json;
         let node = K::Object(
             "Test",
-            HashMap::from([("type", K::Enum("NodeType", "ELLIPSE"))]),
+            kiwi_schema::Fields::from([("type", K::Enum("NodeType", "ELLIPSE"))]),
         );
         let tree = Tree {
             nodes: HashMap::from([("1:1".into(), &node)]),
