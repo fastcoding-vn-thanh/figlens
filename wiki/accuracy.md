@@ -60,7 +60,6 @@ When a change is meant to alter output, or the generator or public fixture chang
 - Sweep of a large production file (2026-10-22, 826 frames with plugin captures): structure (id/name/type/visible/bbox/characters) identical in 771 frames; blendMode, effects, rotation, layoutWrap, isMask, componentProperties 826; boundVariables 796; styles 798; renderBounds (1 px) 759; `variables.json` 783; text `style` 792, `styleOverrideTable` 820, `characterStyleOverrides`/`lineTypes`/`lineIndentations` 826. Pixels ("ok" = at most 1.5% of pixels off by more than 48/255): image fills 2608/2608 byte-identical, SVG assets 5014/5197 ok, reference renders 659/825, render assets 88/221. The remaining differences traced mostly to design edits between capture and `.fig` export and to the renderer gaps in the `direction` topic.
 - Community files (2026-10-22): all 306 top-level frames of the five files bundle with no missing assets. A hand-written HTML/CSS page built only from one bundle's `nodes.json` and SVGs (MCP Apps for Claude, "List views") matches the bundle's reference to a mean of 5.2/255 with 4.25% of pixels off by more than 32, all of it text antialiasing and line breaks.
 
-
 ## Local design-to-HTML demo
 
 Recorded on 2026-10-22 with Pi building the “List views” frame (`467:24651`) from [MCP Apps for Claude (Community)](https://www.figma.com/community/file/1597641111449594397/mcp-apps-for-claude). This is a separate implementation from the hand-written page measured above; no pixel-difference score was measured for Pi's result.
