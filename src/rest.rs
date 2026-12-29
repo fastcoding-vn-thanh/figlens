@@ -582,6 +582,42 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Copies the paints of the fill and stroke styles `k` applies into it, and those of the
+    /// fill styles its text ranges and vector regions apply: the cached copies can be stale, as
+    /// the font fields can, and REST reports the style's. A style's own cached color belongs to
+    /// the default mode, so what is copied is resolved again in this node's `modes`.
+    fn apply_paint_styles(&self, k: &mut Obj, modes: &Modes) {
+        let refs = self.style_refs(k);
+        for (style, field) in [("fill", "fillPaints"), ("stroke", "strokePaints")] {
+            if let Some(v) = self.style_paints(&refs, style, modes) {
+                k.insert(field.into(), v);
+            }
+        }
+        for data in ["textData", "vectorData"] {
+            for e in k
+                .get_mut(data)
+                .and_then(|d| d.get_mut("styleOverrideTable"))
+                .and_then(Json::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_object_mut)
+            {
+                let refs = self.style_refs(e);
+                if let Some(v) = self.style_paints(&refs, "fill", modes) {
+                    e.insert("fillPaints".into(), v);
+                }
+            }
+        }
+    }
+
+    /// The paints of the `kind` style in `refs` (`style_refs`), resolved in `modes`.
+    fn style_paints(&self, refs: &Obj, kind: &str, modes: &Modes) -> Option<Json> {
+        let id = refs.get(kind)?.as_str()?;
+        let mut paints = to_json(self.tree.nodes[id].get("fillPaints")?);
+        bind_paints(&self.vars, Some(&mut paints), modes);
+        Some(paints)
+    }
+
     /// `characterStyleOverrides`, `styleOverrideTable`, `lineTypes` and `lineIndentations`.
     /// An override entry lists the fields its kiwi entry sets; one that applies a text style
     /// lists the style's fields too.
@@ -715,6 +751,7 @@ impl Builder<'_, '_> {
                 bind_paints(&self.vars, kiwi.get_mut(f), &modes);
             }
         }
+        self.apply_paint_styles(&mut kiwi, &modes);
         let mut out = fields(&kiwi, &kind, parent);
         // Read from the stored node: a component's marks do not reach its instances or the
         // layers inside them.
@@ -2514,6 +2551,174 @@ mod tests {
             ];
             assert_eq!(json!(weights), json!([own, 850, 900]), "{id}");
         }
+    }
+
+    #[test]
+    fn linked_paint_styles_win_over_cached_copies() {
+        use kiwi_schema::Value as K;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let guid = |l| {
+            let id = object(vec![("sessionID", K::UInt(9)), ("localID", K::UInt(l))]);
+            object(vec![("guid", id)])
+        };
+        let paint = |r: f32| {
+            let color = object(vec![
+                ("r", K::Float(r)),
+                ("g", K::Float(0.0)),
+                ("b", K::Float(0.0)),
+                ("a", K::Float(1.0)),
+            ]);
+            K::Array(vec![object(vec![
+                ("type", K::Enum("PaintType", "SOLID")),
+                ("color", color),
+            ])])
+        };
+        let style = |r| {
+            object(vec![
+                ("name", K::String("Style".into())),
+                ("styleType", K::Enum("StyleType", "FILL")),
+                ("fillPaints", paint(r)),
+            ])
+        };
+        let (fill, stroke, range) = (style(0.25), style(0.5), style(0.75));
+        let text = object(vec![
+            ("type", K::Enum("NodeType", "TEXT")),
+            ("fillPaints", paint(1.0)),
+            ("strokePaints", paint(1.0)),
+            ("styleIdForFill", guid(1)),
+            ("styleIdForStrokeFill", guid(2)),
+            (
+                "textData",
+                object(vec![
+                    ("characters", K::String("ab".into())),
+                    ("characterStyleIDs", K::Array(vec![K::UInt(0), K::UInt(1)])),
+                    (
+                        "styleOverrideTable",
+                        K::Array(vec![object(vec![
+                            ("styleID", K::UInt(1)),
+                            ("fillPaints", paint(1.0)),
+                            ("styleIdForFill", guid(3)),
+                        ])]),
+                    ),
+                ]),
+            ),
+        ]);
+        // Region 1 applies a style; region 2 and both paints apply one the file does not hold.
+        let region = |id, style| {
+            object(vec![
+                ("styleID", K::UInt(id)),
+                ("fillPaints", paint(1.0)),
+                ("styleIdForFill", guid(style)),
+            ])
+        };
+        let vector = object(vec![
+            ("type", K::Enum("NodeType", "VECTOR")),
+            ("fillPaints", paint(1.0)),
+            ("strokePaints", paint(1.0)),
+            ("styleIdForFill", guid(4)),
+            ("styleIdForStrokeFill", guid(4)),
+            (
+                "vectorData",
+                object(vec![(
+                    "styleOverrideTable",
+                    K::Array(vec![region(1, 3), region(2, 4)]),
+                )]),
+            ),
+        ]);
+        let tree = Tree {
+            nodes: HashMap::from([
+                ("1:1".into(), &text),
+                ("1:2".into(), &vector),
+                ("9:1".into(), &fill),
+                ("9:2".into(), &stroke),
+                ("9:3".into(), &range),
+            ])
+            .into(),
+            children: HashMap::new(),
+            blobs: Vec::new().into(),
+        };
+        let doc = render_nodes(&tree, "1:1");
+        let n = &doc["document"];
+        let red = |p: &Json| p[0]["color"]["r"].as_f64().unwrap();
+        assert_eq!(red(&n["fills"]), 0.25);
+        assert_eq!(red(&n["strokes"]), 0.5);
+        assert_eq!(red(&n["styleOverrideTable"]["1"]["fills"]), 0.75);
+        // The renderer reads the same paints.
+        let r = &n["_r"];
+        assert_eq!(red(&r["fillPaints"]), 0.25);
+        assert_eq!(red(&r["styleOverrideTable"][0]["fillPaints"]), 0.75);
+        let doc = render_nodes(&tree, "1:2");
+        let n = &doc["document"];
+        assert_eq!([red(&n["fills"]), red(&n["strokes"])], [1.0, 1.0]);
+        let regions = &n["_r"]["vectorStyles"];
+        let regions = [0, 1].map(|i| red(&regions[i]["fillPaints"]));
+        assert_eq!(regions, [0.75, 1.0]);
+    }
+
+    #[test]
+    fn a_paint_style_bound_to_a_variable_takes_the_mode_of_the_node_using_it() {
+        use kiwi_schema::Value as K;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let key = |k: &'static str| {
+            let asset = object(vec![("key", K::String(k.into()))]);
+            object(vec![("assetRef", asset)])
+        };
+        // The style's cached color is the light mode's.
+        let style = object(vec![(
+            "fillPaints",
+            K::Array(vec![object(vec![
+                ("color", object(vec![("r", K::Float(0.25))])),
+                (
+                    "colorVar",
+                    object(vec![("value", object(vec![("alias", key("accent"))]))]),
+                ),
+            ])]),
+        )]);
+        let mode = |s: u64| json!({ "sessionID": s, "localID": 0 });
+        let value = |m: u64, r: f64| {
+            json!({ "modeID": mode(m), "variableData": { "dataType": "COLOR",
+                "value": { "colorValue": { "r": r, "g": 0.0, "b": 0.0, "a": 1.0 } } } })
+        };
+        let theme = json!({ "assetRef": { "key": "theme" } });
+        let vars = Vars::from([
+            (
+                "theme".into(),
+                vec![json!({ "key": "theme",
+                    "variableSetModes": [{ "id": mode(1) }, { "id": mode(2) }] })],
+            ),
+            (
+                "accent".into(),
+                vec![json!({ "variableSetID": theme,
+                    "variableDataValues": { "entries": [value(1, 0.25), value(2, 0.75)] } })],
+            ),
+        ]);
+        let dark = json!({ "entries": [{ "variableSetID": theme, "variableModeID": mode(2) }] });
+        let modes = with_modes(&vars, &dark, &Modes::new());
+        let tree = Tree {
+            nodes: HashMap::from([("9:1".into(), &style)]).into(),
+            children: HashMap::new(),
+            blobs: Vec::new().into(),
+        };
+        let builder = Builder {
+            tree: &tree,
+            ex: Expansion {
+                nodes: HashMap::new(),
+                children: HashMap::new(),
+            },
+            base: Mat::IDENTITY,
+            vars,
+            styles: HashMap::new(),
+            dev_status: HashMap::new(),
+            render: false,
+            budget: None,
+        };
+        let mut k = obj(json!({ "styleIdForFill": { "guid": { "sessionID": 9, "localID": 1 } } }));
+        builder.apply_paint_styles(&mut k, &modes);
+        assert_eq!(k["fillPaints"][0]["color"]["r"], 0.75);
     }
 
     #[test]
