@@ -1861,6 +1861,7 @@ fn a_fill_style_reaches_through_the_used_text_ranges_and_painted_vector_regions(
         let key = obj(vec![("key", K::String("brand".into()))]);
         Some(obj(vec![("assetRef", key)]))
     };
+    let paints = || ("fillPaints", K::Array(vec![]));
     let table = || {
         K::Array(vec![
             row(1, local(11), None),
@@ -1873,9 +1874,13 @@ fn a_fill_style_reaches_through_the_used_text_ranges_and_painted_vector_regions(
             // Detached from its style.
             row(4, unset(), Some(40)),
             row(5, library(), None),
+            // The library style may have no copy here, so the next row can paint instead.
+            row(6, library(), None),
+            row(6, None, Some(41)),
+            row(6, None, Some(42)),
         ])
     };
-    let used = || [1, 2, 4, 5].map(K::UInt).to_vec();
+    let used = || [1, 2, 4, 5, 6].map(K::UInt).to_vec();
     let text = obj(vec![
         ("characterStyleIDs", K::Array(used())),
         ("styleOverrideTable", table()),
@@ -1889,10 +1894,12 @@ fn a_fill_style_reaches_through_the_used_text_ranges_and_painted_vector_regions(
         K::Array(vec![
             node(0, None, "DOCUMENT", "Document", vec![]),
             node(1, Some(0), "CANVAS", "Page", vec![]),
-            node(11, Some(1), "RECTANGLE", "Red", vec![]),
-            node(12, Some(1), "RECTANGLE", "Green", vec![]),
-            node(13, Some(1), "RECTANGLE", "Blue", vec![]),
+            node(11, Some(1), "RECTANGLE", "Red", vec![paints()]),
+            node(12, Some(1), "RECTANGLE", "Green", vec![paints()]),
+            node(13, Some(1), "RECTANGLE", "Blue", vec![paints()]),
             node(40, Some(1), "VARIABLE", "Accent", vec![]),
+            node(41, Some(1), "VARIABLE", "Fallback", vec![]),
+            node(42, Some(1), "VARIABLE", "Unused", vec![]),
             node(2, Some(1), "TEXT", "Label", vec![("textData", text)]),
             node(
                 3,
@@ -1928,12 +1935,22 @@ fn a_fill_style_reaches_through_the_used_text_ranges_and_painted_vector_regions(
         };
         assert_eq!(
             edges,
-            [edge("0:11", 0), edge("0:12", 2), edge("StyleKey:brand", 6)]
+            [
+                edge("0:11", 0),
+                edge("0:12", 2),
+                edge("StyleKey:brand", 6),
+                edge("StyleKey:brand", 7)
+            ]
         );
     }
     let mut r = req("0:12");
     r.relations = vec!["uses_style".into()];
     assert_eq!(ids(&run(&index, &r).unwrap()), ["0:2", "0:3"]);
+    for (variable, users) in [("41", vec!["0:2", "0:3"]), ("42", vec![])] {
+        let mut r = req(&format!("VariableID:0:{variable}"));
+        r.resource = true;
+        assert_eq!(ids(&run(&index, &r).unwrap()), users);
+    }
 }
 
 #[test]

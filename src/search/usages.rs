@@ -319,7 +319,11 @@ pub(crate) fn extract(
                 .iter()
                 .map(|row| {
                     let sid = row["styleID"].as_u64();
-                    paints_fill(tree, row) && active(sid) && painted.insert(sid)
+                    match paints_fill(tree, row) {
+                        Some(true) => active(sid) && painted.insert(sid),
+                        Some(false) => active(sid) && !painted.contains(&sid),
+                        None => false,
+                    }
                 })
                 .collect();
             let mut seen = BTreeSet::new();
@@ -355,13 +359,16 @@ pub(crate) fn extract(
             let mut seen = BTreeSet::new();
             for row in table.iter_mut() {
                 let sid = row["styleID"].as_u64();
-                let used = paints_fill(tree, row)
-                    && sid.is_some_and(|sid| {
-                        painted
-                            .binary_search_by(|u| u.as_u64().cmp(&Some(sid)))
-                            .is_ok()
-                            && seen.insert(sid)
-                    });
+                let active = sid.is_some_and(|sid| {
+                    painted
+                        .binary_search_by(|u| u.as_u64().cmp(&Some(sid)))
+                        .is_ok()
+                });
+                let used = match paints_fill(tree, row) {
+                    Some(true) => active && seen.insert(sid),
+                    Some(false) => active && !seen.contains(&sid),
+                    None => false,
+                };
                 if !used {
                     *row = Json::Null;
                 }
@@ -693,11 +700,18 @@ fn alias_bytes(v: &Json, left: &mut usize) -> usize {
 
 /// Whether a style table row paints its range or region: with its own fill paints, or with a fill
 /// style's (`rest::Builder::apply_paint_styles`), beside which Figma may store none in the row.
-fn paints_fill(tree: &Tree, row: &Json) -> bool {
+/// `Some(false)` when that style may have no paints in this file, a library style above all: a
+/// later row of the same styleID can then paint instead.
+fn paints_fill(tree: &Tree, row: &Json) -> Option<bool> {
     let style = &row["styleIdForFill"];
-    row["fillPaints"].is_array()
-        || style["assetRef"]["key"].is_string()
-        || crate::rest::guid(&style["guid"]).is_some_and(|g| tree.nodes.contains_key(&g))
+    if row["fillPaints"].is_array() {
+        return Some(true);
+    }
+    if style["assetRef"]["key"].is_string() {
+        return Some(false);
+    }
+    let local = tree.nodes.get(&crate::rest::node_guid(&style["guid"])?);
+    Some(local.is_some_and(|n| n.get("fillPaints").is_some()))
 }
 
 /// Estimated bytes of the fill paints in `tables`' rows, walking at most `left`: a visit for
