@@ -1364,3 +1364,196 @@ fn base64_pads_like_the_standard_alphabet() {
         ("TWFu".into(), "TWE=".into(), "TQ==".into())
     );
 }
+
+#[test]
+fn a_blended_layer_in_a_mask_or_a_clip_blends_with_what_is_behind() {
+    use serde_json::json;
+    let tree = Tree {
+        nodes: Default::default(),
+        children: Default::default(),
+        blobs: Vec::new(),
+    };
+    let node = |kind: &str, color: Option<[f64; 3]>, extra: Json| {
+        let fills = color
+            .map(|[r, g, b]| json!([{"type": "SOLID", "color": {"r": r, "g": g, "b": b, "a": 1}}]));
+        let mut n = json!({"id": "1:1", "type": kind, "blendMode": "PASS_THROUGH", "_r": {
+            "m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}, "fillPaints": fills,
+        }});
+        for (k, v) in extra.as_object().unwrap() {
+            n[k] = v.clone();
+        }
+        n
+    };
+    let (red, green, blue) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let mask = |kind: &str| {
+        node(
+            "RECTANGLE",
+            Some([1.0; 3]),
+            json!({"isMask": true, "maskType": kind}),
+        )
+    };
+    let multiply = || node("RECTANGLE", Some(green), json!({"blendMode": "MULTIPLY"}));
+    let group = |extra: Json, children: Vec<Json>| {
+        let mut g = node("GROUP", None, extra);
+        g["children"] = Json::Array(children);
+        g
+    };
+    let draw = |children: Vec<Json>| {
+        let mut all = vec![node("RECTANGLE", Some(red), json!({}))];
+        all.extend(children);
+        let frame = group(json!({"type": "FRAME"}), all);
+        let images = |_: &str| None;
+        let svg = Svg::new(&tree, &images).document(&frame, [0.0, 0.0, 10.0, 10.0], 1.0);
+        let p = pixmap(&svg).unwrap().pixel(5, 5).unwrap();
+        (svg, [p.red(), p.green(), p.blue(), p.alpha()])
+    };
+    let clip = || json!({"type": "FRAME", "clipsContent": true});
+    let solid = || node("RECTANGLE", Some(blue), json!({}));
+    let black = [0, 0, 0, 255];
+    // Green multiplied with the red behind is black; blended with an empty group it stays green.
+    for children in [
+        vec![mask("ALPHA"), multiply()],
+        vec![mask("LUMINANCE"), multiply()],
+        vec![mask("ALPHA"), group(json!({}), vec![multiply()])],
+        vec![group(clip(), vec![multiply()])],
+        vec![group(
+            clip(),
+            vec![mask("ALPHA"), group(clip(), vec![multiply()])],
+        )],
+        // Two under one mask, each over what the one before it left.
+        vec![mask("ALPHA"), multiply(), multiply()],
+    ] {
+        assert_eq!(draw(children).1, black);
+    }
+    // Under a half-transparent mask Figma draws half of the blended color.
+    let mut half = mask("ALPHA");
+    half["_r"]["fillPaints"][0]["opacity"] = json!(0.5);
+    let [r, g, b, a] = draw(vec![half.clone(), multiply()]).1;
+    assert!((127..=128).contains(&r) && [g, b, a] == [0, 0, 255]);
+    // A background blur in the export shares each child's markup and cuts what it covers.
+    let blur = json!({"id": "1:9", "type": "RECTANGLE", "_r": {
+        "m": [1, 0, 0, 1, 0, 0], "size": {"x": 2, "y": 2}, "fb": {"x": 0, "y": 0, "width": 2, "height": 2},
+        "effects": [{"type": "BACKGROUND_BLUR", "visible": true, "radius": 1}],
+    }});
+    assert_eq!(draw(vec![mask("ALPHA"), multiply(), blur.clone()]).1, black);
+    assert_eq!(draw(vec![multiply(), blur.clone()]).1, black);
+    assert_eq!(
+        draw(vec![group(clip(), vec![multiply()]), blur.clone()]).1,
+        black
+    );
+    let nested = group(clip(), vec![group(json!({}), vec![solid(), multiply()])]);
+    assert_eq!(draw(vec![mask("ALPHA"), nested, blur.clone()]).1, black);
+    // The drawing order holds: blue is over the blended layer, then under it.
+    assert_eq!(
+        draw(vec![mask("ALPHA"), multiply(), solid()]).1,
+        [0, 0, 255, 255]
+    );
+    assert_eq!(draw(vec![mask("ALPHA"), solid(), multiply()]).1, black);
+    // A container that isolates its layers keeps them to itself.
+    let isolated = |children| group(json!({"blendMode": "NORMAL"}), children);
+    for children in [
+        vec![mask("ALPHA"), isolated(vec![multiply()])],
+        vec![isolated(vec![mask("ALPHA"), multiply()])],
+        vec![isolated(vec![group(clip(), vec![multiply()])])],
+        vec![isolated(vec![multiply()])],
+    ] {
+        assert_eq!(draw(children).1, [0, 255, 0, 255]);
+    }
+    // Under a half-transparent mask a covered layer shows through only between pieces, and a
+    // layer that cannot blend makes none: a mode the renderer lacks, or opacity 0.
+    let yellow = || node("RECTANGLE", Some([1.0, 1.0, 0.0]), json!({}));
+    for extra in [
+        json!({"blendMode": "LINEAR_DODGE"}),
+        json!({"blendMode": "LINEAR_BURN"}),
+        json!({"blendMode": "MULTIPLY", "opacity": 0.0}),
+    ] {
+        let between = node("RECTANGLE", Some(green), extra);
+        let [r, g, b, a] = draw(vec![half.clone(), solid(), between, yellow()]).1;
+        assert!(r >= 254 && (127..=128).contains(&g) && [b, a] == [0, 255]);
+    }
+    // A mode drawn as Normal still keeps the layers in its container to itself.
+    let dodge = json!({"blendMode": "LINEAR_DODGE"});
+    let masked = vec![mask("ALPHA"), multiply()];
+    assert_eq!(draw(vec![group(dodge, masked)]).1, [0, 255, 0, 255]);
+    // A clip or mask in a frame that isolates and has drawn nothing yet stays one group; with
+    // a fill, the layer in it blends with that.
+    for isolating in [json!({"blendMode": "NORMAL"}), json!({"opacity": 0.99})] {
+        let mut frame = group(clip(), vec![solid(), multiply(), yellow()]);
+        for (k, v) in isolating.as_object().unwrap() {
+            frame[k] = v.clone();
+        }
+        let svg = draw(vec![frame.clone()]).0;
+        assert_eq!(svg.matches("<g clip-path=").count(), 1);
+        assert!(!svg.contains("isolation"));
+        let mut inside = frame.clone();
+        inside["clipsContent"] = json!(false);
+        inside["children"] = json!([mask("ALPHA"), solid(), multiply(), yellow()]);
+        assert_eq!(draw(vec![inside]).0.matches("<g mask=").count(), 1);
+        frame["_r"]["fillPaints"] =
+            json!([{"type": "SOLID", "color": {"r": 1, "g": 0, "b": 0, "a": 1}}]);
+        frame["children"] = json!([multiply()]);
+        let [r, g, b, a] = draw(vec![frame]).1;
+        assert!(r <= 3 && [g, b, a] == [0, 0, 255]);
+    }
+    // A frame's strokes stay above its blended layers when a mask further out takes it apart.
+    let mut stroked = group(json!({"type": "FRAME"}), vec![multiply()]);
+    stroked["_r"]["strokePaints"] =
+        json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 1, "a": 1}}]);
+    stroked["_r"]["strokeWeight"] = json!(20);
+    assert_eq!(draw(vec![mask("ALPHA"), stroked]).1, [0, 0, 255, 255]);
+    // What a blur has cut stays cut in the pieces a clip further out wraps.
+    let mut glass = blur.clone();
+    glass["_r"]["size"] = json!({"x": 10, "y": 10});
+    glass["_r"]["fb"] = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    let mut faint = multiply();
+    faint["_r"]["fillPaints"][0]["opacity"] = json!(0.5);
+    let images = |_: &str| None;
+    let alpha = |outer: Json| {
+        let frame = group(
+            outer,
+            vec![group(json!({}), vec![faint.clone(), glass.clone()])],
+        );
+        let svg = Svg::new(&tree, &images).document(&frame, [0.0, 0.0, 10.0, 10.0], 1.0);
+        pixmap(&svg).unwrap().pixel(5, 5).unwrap().alpha()
+    };
+    for outer in [json!({}), clip()] {
+        assert!((127..=128).contains(&alpha(outer)));
+    }
+    // Without a blended layer a mask stays one group.
+    let (svg, _) = draw(vec![
+        mask("ALPHA"),
+        solid(),
+        group(json!({}), vec![solid()]),
+    ]);
+    assert_eq!(svg.matches("<g mask=").count(), 1);
+}
+
+#[test]
+fn many_blended_layers_in_nested_clips_still_render_beside_background_blurs() {
+    use serde_json::json;
+    let tree = Tree {
+        nodes: Default::default(),
+        children: Default::default(),
+        blobs: Vec::new(),
+    };
+    let layer = |blend: &str, effects: Json| {
+        json!({"id": "1:2", "type": "RECTANGLE", "blendMode": blend, "_r": {
+            "m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}, "effects": effects,
+            "fb": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "fillPaints": [{"type": "SOLID", "color": {"r": 0, "g": 1, "b": 0, "a": 0.5}}],
+        }})
+    };
+    let frame = |children: Vec<Json>| {
+        json!({"id": "1:1", "type": "FRAME", "blendMode": "PASS_THROUGH", "clipsContent": true,
+            "_r": {"m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}}, "children": children})
+    };
+    let mut children = vec![layer("MULTIPLY", Json::Null); 320];
+    for _ in 0..10 {
+        children = vec![frame(children)];
+    }
+    let blur = json!([{"type": "BACKGROUND_BLUR", "radius": 4}]);
+    children.extend(vec![layer("PASS_THROUGH", blur); 8]);
+    let images = |_: &str| None;
+    let svg = Svg::new(&tree, &images).document(&frame(children), [0.0, 0.0, 10.0, 10.0], 1.0);
+    assert!(pixmap(&svg).is_ok());
+}
