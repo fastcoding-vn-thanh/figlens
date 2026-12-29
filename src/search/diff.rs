@@ -85,6 +85,8 @@ pub(crate) const FIELDS: [&[&str]; 4] = [
         "borderBottomWeight",
         "borderLeftWeight",
         "dashPattern",
+        "strokeCap",
+        "arcData",
         "effects",
         "opacity",
         "blendMode",
