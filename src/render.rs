@@ -574,12 +574,19 @@ fn geometry(tree: &Tree, list: &Json) -> Vec<(Vec<Seg>, bool)> {
         .collect()
 }
 
-/// Whether a vector-like node's stored fill outline is open: Figma closes the outline of every
-/// closed path and of no open one.
-pub(crate) fn open_path(tree: &Tree, kind: &str, fill_geometry: &Json) -> bool {
-    let paths = geometry(tree, fill_geometry);
+/// Whether `n` draws a stroke aligned inside or outside along a path that is open: Figma closes
+/// the fill outline of every closed path and of no open one.
+pub(crate) fn open_stroke(tree: &Tree, n: &Json) -> bool {
+    let r = &n["_r"];
+    if !matches!(r["strokeAlign"].as_str(), Some("INSIDE" | "OUTSIDE"))
+        || !outlined(n["type"].as_str().unwrap_or(""))
+        || !has_stroke(n)
+    {
+        return false;
+    }
+    let paths = geometry(tree, &r["fillGeometry"]);
     let closed = |(segs, _): &(Vec<Seg>, bool)| segs.iter().any(|s| matches!(s, Seg::Z));
-    outlined(kind) && !paths.is_empty() && !paths.iter().any(closed)
+    !paths.is_empty() && !paths.iter().any(closed)
 }
 
 /// Corner radii `[tl, tr, br, bl]` of a REST node.
