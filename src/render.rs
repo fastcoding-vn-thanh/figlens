@@ -143,8 +143,9 @@ fn collect_refs(v: &Json, out: &mut Vec<String>) {
             {
                 out.push(r.to_owned());
             }
-            // REST does not list a vector region's paints.
-            if o.get("_r").is_some_and(|r| r["vectorStyles"].is_array()) {
+            // REST does not list a vector region's paints, and lists a text range's from the last
+            // row of its style, where the renderer draws the first one with paints.
+            if o.get("_r").is_some_and(Json::is_object) {
                 for (paints, _) in paint_lists(v) {
                     for p in paints.as_array().into_iter().flatten() {
                         if let Some(r) = p["image"]["hash"].as_str()
