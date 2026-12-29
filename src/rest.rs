@@ -2430,6 +2430,94 @@ mod tests {
     }
 
     #[test]
+    fn a_text_style_brings_its_own_weight_axis_to_a_node_and_a_range() {
+        use kiwi_schema::Value as K;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let font = |style: &'static str| {
+            object(vec![
+                ("family", K::String("Icons".into())),
+                ("style", K::String(style.into())),
+                ("postscript", K::String("".into())),
+            ])
+        };
+        let axis = |value| {
+            K::Array(vec![object(vec![
+                ("axisTag", K::UInt(u32::from_be_bytes(*b"wght"))),
+                ("value", K::Float(value)),
+            ])])
+        };
+        let applied = |local| {
+            let guid = object(vec![("sessionID", K::UInt(9)), ("localID", K::UInt(local))]);
+            ("styleIdForText", object(vec![("guid", guid)]))
+        };
+        let style = |own: Vec<(&'static str, K<'static>)>| {
+            let mut fields = vec![
+                ("styleType", K::Enum("StyleType", "TEXT")),
+                ("fontName", font("Solid")),
+            ];
+            fields.extend(own);
+            object(fields)
+        };
+        let (with_axis, without) = (style(vec![("fontVariations", axis(850.0))]), style(vec![]));
+        // Each text has an axis of its own, which belongs to its own font.
+        let text = |own: Vec<(&'static str, K<'static>)>| {
+            let recorded = object(vec![("key", font("Solid")), ("fontWeight", K::Int(900))]);
+            let range = |id, style| object(vec![("styleID", K::UInt(id)), applied(style)]);
+            let mut fields = vec![
+                ("type", K::Enum("NodeType", "TEXT")),
+                ("fontName", font("Medium")),
+                ("fontVariations", axis(450.0)),
+                (
+                    "derivedTextData",
+                    object(vec![("fontMetaData", K::Array(vec![recorded]))]),
+                ),
+                (
+                    "textData",
+                    object(vec![
+                        ("characters", K::String("abc".into())),
+                        (
+                            "characterStyleIDs",
+                            K::Array(vec![K::UInt(0), K::UInt(1), K::UInt(2)]),
+                        ),
+                        (
+                            "styleOverrideTable",
+                            K::Array(vec![range(1, 1), range(2, 2)]),
+                        ),
+                    ]),
+                ),
+            ];
+            fields.extend(own);
+            object(fields)
+        };
+        let texts = [text(vec![]), text(vec![applied(1)]), text(vec![applied(2)])];
+        let tree = Tree {
+            nodes: HashMap::from([
+                ("1:1".into(), &texts[0]),
+                ("1:2".into(), &texts[1]),
+                ("1:3".into(), &texts[2]),
+                ("9:1".into(), &with_axis),
+                ("9:2".into(), &without),
+            ]),
+            children: HashMap::new(),
+            blobs: Vec::new(),
+        };
+        // A style without an axis takes the weight the layout records, not the text's axis.
+        for (id, own) in [("1:1", 450), ("1:2", 850), ("1:3", 900)] {
+            let doc = nodes(&tree, id);
+            let text = &doc["document"];
+            let ranges = &text["styleOverrideTable"];
+            let weights = [
+                &text["style"]["fontWeight"],
+                &ranges["1"]["fontWeight"],
+                &ranges["2"]["fontWeight"],
+            ];
+            assert_eq!(json!(weights), json!([own, 850, 900]), "{id}");
+        }
+    }
+
+    #[test]
     fn letter_spacing_percent_is_relative_to_font_size() {
         let k = obj(json!({
             "fontSize": 20.0,
