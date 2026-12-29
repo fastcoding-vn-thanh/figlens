@@ -574,6 +574,14 @@ fn geometry(tree: &Tree, list: &Json) -> Vec<(Vec<Seg>, bool)> {
         .collect()
 }
 
+/// Whether a vector-like node's stored fill outline is open: Figma closes the outline of every
+/// closed path and of no open one.
+pub(crate) fn open_path(tree: &Tree, kind: &str, fill_geometry: &Json) -> bool {
+    let paths = geometry(tree, fill_geometry);
+    let closed = |(segs, _): &(Vec<Seg>, bool)| segs.iter().any(|s| matches!(s, Seg::Z));
+    outlined(kind) && !paths.is_empty() && !paths.iter().any(closed)
+}
+
 /// Corner radii `[tl, tr, br, bl]` of a REST node.
 fn radii(n: &Json) -> [f64; 4] {
     match n["rectangleCornerRadii"].as_array() {

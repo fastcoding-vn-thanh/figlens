@@ -808,7 +808,7 @@ impl Builder<'_, '_> {
             b.used
                 .set(b.used.get() + serde_json::to_vec(&out).map_or(0, |v| v.len()));
         }
-        out.insert("_r".into(), render_input(&kiwi, matrix));
+        out.insert("_r".into(), render_input(self.tree, &kiwi, &kind, matrix));
         let mut node = Json::Object(out);
         let shown = rendered
             && node["visible"] != json!(false)
@@ -915,8 +915,13 @@ fn individual_stroke_weights(k: &Obj) -> Option<Json> {
 }
 
 /// What `render` needs of a node beyond its REST fields, with its page transform.
-fn render_input(k: &Obj, matrix: Mat) -> Json {
+fn render_input(tree: &Tree, k: &Obj, kind: &str, matrix: Mat) -> Json {
     let text = at(k, "textData");
+    // An open path has no inside: Figma draws its stroke centered whatever its alignment says.
+    let stroke_align = match render::open_path(tree, kind, at(k, "fillGeometry")) {
+        true => &json!("CENTER"),
+        false => at(k, "strokeAlign"),
+    };
     json!({
         "m": render::mat_json(matrix),
         "size": at(k, "size"),
@@ -928,7 +933,7 @@ fn render_input(k: &Obj, matrix: Mat) -> Json {
         "vectorStyles": at(k, "vectorData")["styleOverrideTable"],
         "strokeGeometry": at(k, "strokeGeometry"),
         "strokeWeight": at(k, "strokeWeight"),
-        "strokeAlign": at(k, "strokeAlign"),
+        "strokeAlign": stroke_align,
         "dashPattern": at(k, "dashPattern"),
         "effects": at(k, "effects"),
         "glyphs": at(k, "derivedTextData")["glyphs"],

@@ -609,6 +609,91 @@ fn per_side_strokes_draw_with_a_zero_stroke_weight_from_geometry_or_the_box() {
 }
 
 #[test]
+fn an_open_path_draws_its_inside_stroke_centered() {
+    use kiwi_schema::Value as K;
+    use std::collections::HashMap;
+    let object =
+        |fields: Vec<(&'static str, K<'static>)>| K::Object("Test", fields.into_iter().collect());
+    // An outline through `points`, closed or not.
+    let blob = |points: &[(f32, f32)], closed: bool| {
+        let mut bytes = Vec::new();
+        for (i, (x, y)) in points.iter().enumerate() {
+            bytes.push(if i == 0 { 1 } else { 2 });
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        if closed {
+            bytes.push(0);
+        }
+        object(vec![("bytes", K::Bytes(bytes))])
+    };
+    let geometry = |i: u32| K::Array(vec![object(vec![("commandsBlob", K::UInt(i))])]);
+    let color = object(vec![
+        ("r", K::Float(0.0)),
+        ("g", K::Float(0.0)),
+        ("b", K::Float(1.0)),
+        ("a", K::Float(1.0)),
+    ]);
+    let paint = object(vec![
+        ("type", K::Enum("PaintType", "SOLID")),
+        ("color", color),
+    ]);
+    let vector = |(x, y): (f32, f32), fill: u32, stroke: u32| {
+        object(vec![
+            ("type", K::Enum("NodeType", "VECTOR")),
+            ("size", object(vec![("x", K::Float(x)), ("y", K::Float(y))])),
+            ("strokeWeight", K::Float(4.0)),
+            ("strokeAlign", K::Enum("StrokeAlign", "INSIDE")),
+            ("strokePaints", K::Array(vec![paint.clone()])),
+            ("fillGeometry", geometry(fill)),
+            ("strokeGeometry", geometry(stroke)),
+        ])
+    };
+    let square = [(0., 0.), (16., 0.), (16., 16.), (0., 16.)];
+    let blobs = [
+        blob(&[(0., 0.), (16., 0.)], false),
+        blob(&[(0., -2.), (16., -2.), (16., 2.), (0., 2.)], true),
+        blob(&[(0., 0.), (16., 16.)], false),
+        blob(
+            &[(1.5, -1.5), (17.5, 14.5), (14.5, 17.5), (-1.5, 1.5)],
+            true,
+        ),
+        blob(&square, true),
+        blob(&[(0., -4.), (16., -4.), (16., 4.), (0., 4.)], true),
+    ];
+    let (line, diagonal, closed) = (
+        vector((16., 0.), 0, 1),
+        vector((16., 16.), 2, 3),
+        vector((16., 16.), 4, 5),
+    );
+    let tree = Tree {
+        nodes: HashMap::from([
+            ("1:1".into(), &line),
+            ("1:2".into(), &diagonal),
+            ("1:3".into(), &closed),
+        ]),
+        children: HashMap::new(),
+        blobs: blobs.iter().collect(),
+    };
+    let images = |_: &str| None;
+    let alpha = |id: &str, area: Rect, x: u32, y: u32| {
+        let doc = crate::rest::render_nodes(&tree, id);
+        let n = &doc["document"];
+        assert_eq!(n["strokeAlign"], "INSIDE", "REST keeps the stored value");
+        assert_eq!(render_bounds(n), Some(area));
+        let svg = Svg::new(&tree, &images).document(n, area, 1.0);
+        pixmap(&svg).unwrap().pixel(x, y).unwrap().alpha()
+    };
+    let flat = [0.0, -2.0, 16.0, 2.0];
+    assert!((0..4).all(|y| alpha("1:1", flat, 8, y) == 255));
+    let slanted = [-1.5, -1.5, 17.5, 17.5];
+    assert_eq!(alpha("1:2", slanted, 9, 9), 255);
+    assert_eq!(alpha("1:2", slanted, 16, 2), 0);
+    // A closed path still keeps only the part of the stroke inside it.
+    assert_eq!(alpha("1:3", [0.0, 0.0, 16.0, 4.0], 8, 1), 255);
+}
+
+#[test]
 fn background_blur_continues_past_the_clipping_frame_edge() {
     let tree = Tree {
         nodes: Default::default(),
