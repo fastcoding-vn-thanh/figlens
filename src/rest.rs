@@ -1,9 +1,8 @@
 //! Figma REST-shaped `nodes.json` (the plugin's export) built from a `.fig`:
 //! kiwi fields are renamed and reshaped into the REST fields design-to-code reads.
 
-use std::cell::{Cell, OnceCell};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::HashMap;
 
 use serde_json::{Map, Value as Json, json};
 
@@ -262,7 +261,6 @@ fn build(
         vars: variables(tree),
         styles,
         dev_status,
-        font_weights: OnceCell::new(),
         render,
         budget,
     };
@@ -523,8 +521,6 @@ struct Builder<'t, 'a> {
     budget: Option<&'t Budget<'t>>,
     /// Stored node id → REST `devStatus`.
     dev_status: HashMap<String, Json>,
-    /// The file's [`font_weights`], read on first use.
-    font_weights: OnceCell<HashMap<Font, u32>>,
 }
 
 impl Builder<'_, '_> {
@@ -577,26 +573,6 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// `text_style` with the weight the font declares: the one `k`'s own layout recorded for it,
-    /// else the file's. The style name decides only for a font the file never laid out.
-    fn text_style(&self, k: &Obj) -> Json {
-        let mut style = text_style(k);
-        let name = at(k, "fontName");
-        if let (Some(family), Some(face)) = (name["family"].as_str(), name["style"].as_str()) {
-            let font = (family.to_owned(), face.to_owned());
-            let own = declared_weights(&at(k, "derivedTextData")["fontMetaData"])
-                .find_map(|(f, weight)| (f == font).then_some(weight));
-            let weight = own.or_else(|| {
-                let weights = self.font_weights.get_or_init(|| font_weights(self.tree));
-                weights.get(&font).copied()
-            });
-            if let Some(weight) = weight {
-                style["fontWeight"] = json!(weight);
-            }
-        }
-        style
-    }
-
     /// `characterStyleOverrides`, `styleOverrideTable`, `lineTypes` and `lineIndentations`.
     /// An override entry lists the fields its kiwi entry sets; one that applies a text style
     /// lists the style's fields too.
@@ -635,7 +611,7 @@ impl Builder<'_, '_> {
                 set.extend(override_fields(f));
                 merged.insert(f.clone(), v.clone());
             }
-            let full = self.text_style(&merged);
+            let full = text_style(&merged);
             let mut entry: Obj = set
                 .into_iter()
                 .filter_map(|f| Some((f.to_owned(), full.get(f)?.clone())))
@@ -723,9 +699,6 @@ impl Builder<'_, '_> {
             }
         }
         let mut out = fields(&kiwi, &kind, parent);
-        if kind == "TEXT" {
-            out.insert("style".into(), self.text_style(&kiwi));
-        }
         let root_parent = parent
             .is_none()
             .then(|| parent_id(self.tree, id))
@@ -1293,6 +1266,7 @@ fn fields(k: &Obj, kind: &str, parent: Option<&Obj>) -> Obj {
 
     if kind == "TEXT" {
         put("characters", at(k, "textData")["characters"].clone());
+        put("style", text_style(k));
     }
     out
 }
@@ -1314,7 +1288,7 @@ fn text_style(k: &Obj) -> Json {
         "fontFamily": font["family"],
         "fontPostScriptName": font["postscript"],
         "fontStyle": font_style,
-        "fontWeight": font_weight(font_style),
+        "fontWeight": declared_weight(k, font).unwrap_or_else(|| font_weight(font_style)),
         "fontSize": size,
         "textAlignHorizontal": k.get("textAlignHorizontal").unwrap_or(&json!("LEFT")),
         "textAlignVertical": k.get("textAlignVertical").unwrap_or(&json!("TOP")),
@@ -1413,47 +1387,20 @@ fn override_fields(kiwi: &str) -> &'static [&'static str] {
     }
 }
 
-/// Family and style of a font, as `fontName` and `fontMetaData` name it.
-type Font = (String, String);
-
-/// The weights a layout's `fontMetaData` declares. An entry without one is skipped.
-fn declared_weights(meta: &Json) -> impl Iterator<Item = (Font, u32)> + '_ {
-    meta.as_array().into_iter().flatten().filter_map(|m| {
-        let name = |f: &str| m["key"][f].as_str().map(str::to_owned);
-        let weight = m["fontWeight"].as_f64()? as u32;
-        (weight > 0).then_some(((name("family")?, name("style")?), weight))
-    })
+/// The weight `font` declares, as the text's own saved layout records it. An entry without a
+/// weight, or with 0, is skipped.
+fn declared_weight(k: &Obj, font: &Json) -> Option<u32> {
+    at(k, "derivedTextData")["fontMetaData"]
+        .as_array()?
+        .iter()
+        .filter(|m| ["family", "style"].iter().all(|f| m["key"][f] == font[f]))
+        .filter_map(|m| m["fontWeight"].as_f64())
+        .map(|w| w as u32)
+        .find(|w| *w > 0)
 }
 
-/// Each font's weight from every layout in the file, those kept for instance texts included.
-/// Layouts can disagree on one font: the most common weight wins, the lower one on a tie.
-fn font_weights(tree: &Tree) -> HashMap<Font, u32> {
-    let mut counts: HashMap<Font, BTreeMap<u32, usize>> = HashMap::new();
-    let mut read = |owner: &kiwi_schema::Value| {
-        let meta = owner
-            .get("derivedTextData")
-            .and_then(|d| d.get("fontMetaData"));
-        for (font, weight) in declared_weights(&meta.map_or(Json::Null, to_json)) {
-            *counts.entry(font).or_default().entry(weight).or_default() += 1;
-        }
-    };
-    for node in tree.nodes.values() {
-        read(node);
-        if let Some(kiwi_schema::Value::Array(rows)) = node.get("derivedSymbolData") {
-            rows.iter().for_each(&mut read);
-        }
-    }
-    counts
-        .into_iter()
-        .filter_map(|(font, weights)| {
-            let most = weights.into_iter().max_by_key(|&(w, n)| (n, Reverse(w)))?;
-            Some((font, most.0))
-        })
-        .collect()
-}
-
-/// CSS-style weight from a font style name such as "SemiBold Italic", for a font the file
-/// never laid out.
+/// CSS-style weight from a font style name such as "SemiBold Italic", for a text whose layout
+/// does not record its font's weight.
 fn font_weight(style: &str) -> u32 {
     let s = style.to_lowercase().replace([' ', '-'], "");
     [
@@ -2039,101 +1986,40 @@ mod tests {
     }
 
     #[test]
-    fn a_weight_is_the_one_the_font_declares() {
-        use kiwi_schema::Value as K;
-        type Meta = (&'static str, &'static str, Option<u32>);
-        let object = |fields: Vec<(&'static str, K<'static>)>| {
-            K::Object("Test", fields.into_iter().collect())
+    fn a_weight_is_the_one_the_texts_own_layout_records() {
+        let entry = |family: &str, style: &str| json!({ "key": { "family": family, "style": style, "postscript": "" } });
+        let weighing = |family: &str, style: &str, weight: u32| {
+            let mut e = entry(family, style);
+            e["fontWeight"] = json!(weight);
+            e
         };
-        let font = |family: &str, style: &str| {
-            object(vec![
-                ("family", K::String(family.to_owned())),
-                ("style", K::String(style.to_owned())),
-            ])
+        let weight = |style: &str, meta: Json| {
+            text_style(&obj(json!({
+                "fontName": { "family": "Icons", "style": style, "postscript": "" },
+                "derivedTextData": { "fontMetaData": meta },
+            })))["fontWeight"]
+                .take()
         };
-        let laid_out = |meta: Vec<Meta>| {
-            let entries = meta.into_iter().map(|(family, style, weight)| {
-                let mut entry = vec![("key", font(family, style))];
-                entry.extend(weight.map(|w| ("fontWeight", K::UInt(w))));
-                object(entry)
-            });
-            object(vec![("fontMetaData", K::Array(entries.collect()))])
-        };
-        let text = |family, style, meta: Vec<Meta>| {
-            object(vec![
-                ("type", K::Enum("NodeType", "TEXT")),
-                ("fontName", font(family, style)),
-                ("fontSize", K::Float(16.0)),
-                ("derivedTextData", laid_out(meta)),
-            ])
-        };
-        let instance = object(vec![(
-            "derivedSymbolData",
-            K::Array(vec![object(vec![(
-                "derivedTextData",
-                laid_out(vec![("Kept", "M", Some(500))]),
-            )])]),
-        )]);
-        let mut ranged = text(
-            "Icons",
-            "Solid",
-            vec![("Icons", "Solid", Some(900)), ("Face", "Heavy", Some(800))],
-        );
-        if let K::Object(_, fields) = &mut ranged {
-            let range = object(vec![
-                ("styleID", K::UInt(1)),
-                ("fontName", font("Face", "Heavy")),
-            ]);
-            fields.insert(
-                "textData",
-                object(vec![
-                    ("characters", K::String("ab".into())),
-                    ("characterStyleIDs", K::Array(vec![K::UInt(0), K::UInt(1)])),
-                    ("styleOverrideTable", K::Array(vec![range])),
-                ]),
-            );
-        }
-        let nodes = [
-            ranged,
-            // Its own weight stands although another one is more common.
-            text("Book", "Book", vec![("Book", "Book", Some(350))]),
-            text("Book", "Book", vec![("Book", "Book", Some(400))]),
-            text("Book", "Book", vec![("Book", "Book", Some(400))]),
-            // No weight of its own, or a zero: the most common one in the file.
-            text("Book", "Book", vec![("Book", "Book", None)]),
-            text("Book", "Book", vec![("Book", "Book", Some(0))]),
-            // As many of each: the lower one.
-            text("Tie", "Bold", vec![("Tie", "Bold", Some(650))]),
-            text("Tie", "Bold", vec![("Tie", "Bold", Some(640))]),
-            text("Tie", "Bold", vec![]),
-            // Laid out only inside an instance.
-            text("Kept", "M", vec![]),
-            // Never laid out with a weight: the style name.
-            text("Other", "Semi Bold", vec![("Other", "Semi Bold", None)]),
-            instance,
-        ];
-        let tree = Tree {
-            nodes: nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (format!("1:{i}"), n))
-                .collect(),
-            children: HashMap::new(),
-            blobs: Vec::new(),
-        };
-        let document =
-            |i: usize| resolve_nodes(&tree, &format!("1:{i}")).unwrap()["document"].take();
-        let weights: Vec<Json> = (0..11)
-            .map(|i| document(i)["style"]["fontWeight"].take())
-            .collect();
+        let solid = weighing("Icons", "Solid", 900);
+        assert_eq!(weight("Solid", json!([solid])), 900);
+        // Every font of a text has an entry, so each style range finds its own.
+        let mixed = json!([solid, weighing("Icons", "Heavy", 800)]);
+        assert_eq!(weight("Heavy", mixed), 800);
+        // Not a multiple of 100, as fonts may declare.
         assert_eq!(
-            json!(weights),
-            json!([900, 350, 400, 400, 400, 400, 650, 640, 640, 500, 600])
+            weight("Semibold", json!([weighing("Icons", "Semibold", 590)])),
+            590
         );
+        // An entry without a weight, or with 0, falls through, here to a later one.
+        let unset = [entry("Icons", "Solid"), weighing("Icons", "Solid", 0)];
+        assert_eq!(weight("Solid", json!([unset[0], unset[1], solid])), 900);
+        assert_eq!(weight("Solid", json!(unset)), 400);
+        // No weight for this family and style: the style name.
         assert_eq!(
-            document(0)["styleOverrideTable"]["1"]["fontWeight"],
-            json!(800)
+            weight("Semi Bold", json!([weighing("Other", "Semi Bold", 900)])),
+            600
         );
+        assert_eq!(weight("Semi Bold", Json::Null), 600);
     }
 
     #[test]
