@@ -703,6 +703,17 @@ impl Builder<'_, '_> {
             }
         }
         let mut out = fields(&kiwi, &kind, parent);
+        // Read from the stored node: a component's marks do not reach its instances or the
+        // layers inside them.
+        let marks = self
+            .tree
+            .nodes
+            .get(id)
+            .and_then(|n| n.get("exportSettings"));
+        let exports = marks.map_or_else(Vec::new, |m| export_settings(&to_json(m)));
+        if !exports.is_empty() {
+            out.insert("exportSettings".into(), Json::Array(exports));
+        }
         let root_parent = parent
             .is_none()
             .then(|| parent_id(self.tree, id))
@@ -921,6 +932,47 @@ fn individual_stroke_weights(k: &Obj) -> Option<Json> {
         };
         json!({ "top": side("Top"), "right": side("Right"), "bottom": side("Bottom"), "left": side("Left") })
     })
+}
+
+/// REST `strokeCap`; only the two line arrows are stored under another name.
+fn stroke_cap(kiwi: &str) -> &str {
+    match kiwi {
+        "ARROW_LINES" => "LINE_ARROW",
+        "ARROW_EQUILATERAL" => "TRIANGLE_ARROW",
+        other => other,
+    }
+}
+
+/// REST `exportSettings`: the exports the designer marked on the node.
+fn export_settings(stored: &Json) -> Vec<Json> {
+    stored
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let format = match e["imageType"].as_str()? {
+                "JPEG" => "JPG",
+                other => other,
+            };
+            let c = &e["constraint"];
+            let kind = match c["type"].as_str() {
+                Some("CONTENT_WIDTH") => "WIDTH",
+                Some("CONTENT_HEIGHT") => "HEIGHT",
+                _ => "SCALE",
+            };
+            Some(json!({
+                "suffix": e["suffix"].as_str().unwrap_or(""),
+                "format": format,
+                "constraint": { "type": kind, "value": c["value"].as_f64().unwrap_or(1.0) },
+            }))
+        })
+        .collect()
+}
+
+/// Whether `arcData` is the default of an ellipse: a full turn from 0 without a hole.
+pub(crate) fn is_full_ellipse(arc: &Json) -> bool {
+    let is = |field: &str, v: f64| (arc[field].as_f64().unwrap_or(0.0) - v).abs() < 1e-5;
+    is("startingAngle", 0.0) && is("endingAngle", std::f64::consts::TAU) && is("innerRadius", 0.0)
 }
 
 /// What `render` needs of a node beyond its REST fields, with its page transform.
@@ -1160,6 +1212,18 @@ fn fields(k: &Obj, kind: &str, parent: Option<&Obj>) -> Obj {
     }
     if let Some(sides) = individual_stroke_weights(k) {
         put("individualStrokeWeights", sides);
+    }
+    if let Some(dashes) = k.get("dashPattern").filter(|d| **d != json!([])) {
+        put("strokeDashes", dashes.clone());
+    }
+    if let Some(cap) = text("strokeCap").filter(|c| *c != "NONE") {
+        put("strokeCap", json!(stroke_cap(cap)));
+    }
+    if let Some(arc) = k
+        .get("arcData")
+        .filter(|a| kind == "ELLIPSE" && !is_full_ellipse(a))
+    {
+        put("arcData", arc.clone());
     }
     // With independent corners the four radii win over cornerRadius; equal ones are reported as one.
     let mut radius = num("cornerRadius");
@@ -1988,6 +2052,118 @@ mod tests {
         );
         let uniform = obj(json!({ "strokeWeight": 1.0, "borderBottomWeight": 3.0 }));
         assert!(!fields(&uniform, "FRAME", None).contains_key("individualStrokeWeights"));
+    }
+
+    #[test]
+    fn dashes_and_caps_use_the_rest_shape_and_skip_defaults() {
+        let out = |k: Json| fields(&obj(k), "LINE", None);
+        assert_eq!(
+            out(json!({ "dashPattern": [8.0, 4.0] }))["strokeDashes"],
+            json!([8.0, 4.0])
+        );
+        for (stored, rest) in [
+            ("ARROW_LINES", "LINE_ARROW"),
+            ("ARROW_EQUILATERAL", "TRIANGLE_ARROW"),
+            ("ROUND", "ROUND"),
+        ] {
+            assert_eq!(out(json!({ "strokeCap": stored }))["strokeCap"], rest);
+        }
+        let plain = out(json!({ "dashPattern": [], "strokeCap": "NONE" }));
+        assert!(!plain.contains_key("strokeDashes") && !plain.contains_key("strokeCap"));
+    }
+
+    #[test]
+    fn export_settings_use_the_rest_shape_and_stay_on_the_marked_node() {
+        use kiwi_schema::Value as K;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let guid = |s, l| object(vec![("sessionID", K::UInt(s)), ("localID", K::UInt(l))]);
+        let marks = |list: &[(&'static str, &'static str, f32)]| {
+            let list = list.iter().map(|(format, kind, value)| {
+                object(vec![
+                    ("suffix", K::String("@2x".into())),
+                    ("imageType", K::Enum("ImageType", format)),
+                    (
+                        "constraint",
+                        object(vec![
+                            ("type", K::Enum("ExportConstraintType", kind)),
+                            ("value", K::Float(*value)),
+                        ]),
+                    ),
+                ])
+            });
+            ("exportSettings", K::Array(list.collect()))
+        };
+        let instance = |mut own: Vec<(&'static str, K<'static>)>| {
+            own.push(("type", K::Enum("NodeType", "INSTANCE")));
+            own.push(("symbolData", object(vec![("symbolID", guid(1, 1))])));
+            object(own)
+        };
+        let main = object(vec![
+            ("type", K::Enum("NodeType", "SYMBOL")),
+            marks(&[
+                ("JPEG", "CONTENT_SCALE", 2.0),
+                ("PNG", "CONTENT_WIDTH", 512.0),
+                ("SVG", "CONTENT_HEIGHT", 64.0),
+            ]),
+        ]);
+        let layer = object(vec![
+            ("type", K::Enum("NodeType", "RECTANGLE")),
+            marks(&[("PNG", "CONTENT_SCALE", 1.0)]),
+        ]);
+        let unmarked = instance(vec![marks(&[])]);
+        let marked = instance(vec![marks(&[("PDF", "CONTENT_SCALE", 1.0)])]);
+        let tree = Tree {
+            nodes: HashMap::from([
+                ("1:1".into(), &main),
+                ("1:2".into(), &layer),
+                ("2:1".into(), &unmarked),
+                ("2:2".into(), &marked),
+            ]),
+            children: HashMap::from([("1:1".into(), vec!["1:2".into()])]),
+            blobs: Vec::new(),
+        };
+        let rest = |format: &str, kind: &str, value: f64| {
+            json!({ "suffix": "@2x", "format": format,
+                "constraint": { "type": kind, "value": value } })
+        };
+        let document = |id: &str| nodes(&tree, id)["document"].clone();
+        let out = document("1:1");
+        assert_eq!(
+            out["exportSettings"],
+            json!([
+                rest("JPG", "SCALE", 2.0),
+                rest("PNG", "WIDTH", 512.0),
+                rest("SVG", "HEIGHT", 64.0),
+            ])
+        );
+        assert_eq!(
+            out["children"][0]["exportSettings"],
+            json!([rest("PNG", "SCALE", 1.0)])
+        );
+        // The component's marks reach neither its instances nor the layers inside them.
+        for (id, own) in [
+            ("2:1", Json::Null),
+            ("2:2", json!([rest("PDF", "SCALE", 1.0)])),
+        ] {
+            let out = document(id);
+            assert_eq!(out["exportSettings"], own);
+            assert_eq!(out["children"][0]["type"], "RECTANGLE");
+            assert_eq!(out["children"][0]["exportSettings"], Json::Null);
+        }
+    }
+
+    #[test]
+    fn arc_data_is_left_out_for_a_plain_full_ellipse() {
+        let arc = |start: f64, end: f64, inner: f64| json!({ "startingAngle": start, "endingAngle": end, "innerRadius": inner });
+        let out = |a: &Json, kind: &str| fields(&obj(json!({ "arcData": a })), kind, None);
+        let full = f64::from(std::f32::consts::TAU);
+        assert!(!out(&arc(0.0, full, 0.0), "ELLIPSE").contains_key("arcData"));
+        for shown in [arc(0.0, 3.0, 0.0), arc(0.0, full, 0.5), arc(1.0, full, 0.0)] {
+            assert_eq!(out(&shown, "ELLIPSE")["arcData"], shown);
+        }
+        assert!(!out(&arc(0.0, 3.0, 0.0), "RECTANGLE").contains_key("arcData"));
     }
 
     #[test]
