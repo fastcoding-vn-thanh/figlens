@@ -37,3 +37,21 @@ docker compose run --rm -e FIGLENS_PROBE_FILE=<file.fig> dev cargo test --locked
 ```
 
 All 87,237 ranges of Material 3 pass, and each one starts where the one before it ends.
+
+## Item limit against a file past it (2026-12-29)
+
+[storytold/figcraft#4287](https://github.com/storytold/figcraft/issues/4287) links a public generated file: 8,000 copies of one screen, 3 MB, 120,288,033 items by the preflight's count (limit 16,777,216). Use it to check that a scoped decode still refuses safely. The smaller files below hold its first N screens, cut with a scratch script that is not in the repository.
+
+Release builds on Linux aarch64 with 4 CPU: `main` at `65c83918` (binary SHA-256 `7e767e54…`) and, as "lazy", the proposed tree of #273 at `f5f1bf76` behind a scratch switch (`d4f66761…`).
+
+| Case | Container, runs | Full decode | Lazy |
+|---|---|---:|---:|
+| All 8,000 screens, `tree` | 1 GB, one | refused, 0.18 s, 254 MB | refused, 0.15 s, 258 MB |
+| 1,115 screens (16,765,173 items, 0.43 MB file), `nodes` of one screen | 4 GB, median of 3 | 947 ms, 2,567 MB | 158 ms, 66 MB |
+| 1,100 screens, `nodes` of the whole page | 4 GB, median of 5 | 3,295 ms, 2,796 MB | 3,966 ms, 2,843 MB |
+| 500 screens, `nodes` of the whole page | 4 GB, median of 5 | 1,514 ms, 1,275 MB | 1,783 ms, 1,283 MB |
+
+- The refusal is safe: in 1 GB the CLI exits 1 without output for each of eight commands, and the MCP server answers the next request.
+- A file just under the limit is not: this one needs about 153 bytes for each item, so in 1 GB the full decode of 1,115 screens is killed, the MCP server with it, or stalls. Do not raise the limit while a command decodes everything.
+- When a command reads every node, a lazy tree saves no memory and was 18-20% slower here.
+- Every layer is empty: one component without children or fills, and no blobs. The file says nothing about rendering.
