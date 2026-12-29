@@ -930,7 +930,7 @@ impl Drawn {
 
     /// The drawing in a group with `attrs`, which isolate it: a blended layer gets a group of its
     /// own that carries its blend mode too, so it blends with what is behind the group.
-    // shortcut: Figma applies a mask once to the blended result, here each piece is masked, so where pieces overlap under a partly transparent mask what is below shows through; draw the group over a copy of its backdrop when a design needs it.
+    // shortcut: Figma applies a mask once to the blended result, here each piece is masked or clipped, so where pieces overlap under a partly transparent mask, or at the antialiased edge of a mask or rounded clip, what is below shows through; draw the group over a copy of its backdrop when a design needs it.
     fn within(self, attrs: &str) -> Drawn {
         let Some(mut parts) = self.parts else {
             let svg = format!("<g {attrs}>{}</g>", self.svg);
@@ -975,6 +975,8 @@ pub struct Svg<'t, 'a> {
     /// Cost of the cuts made so far, against the same budget as blurs: each cut is another layer
     /// that redraws the outlines it cuts.
     cuts: usize,
+    /// Pieces shared apart so far, against `MAX_PIECES`.
+    pieces: usize,
     /// Set while drawing what is never seen itself: mask content, which only lends its alpha or
     /// luminance, or a zero-opacity subtree. A blur there is not drawn: it would not show, would
     /// use up the budget, and masks are referenced outside `<use>`, beyond blur-free copies.
@@ -1012,6 +1014,7 @@ impl<'t, 'a> Svg<'t, 'a> {
             unseen: false,
             holes: Vec::new(),
             cuts: 0,
+            pieces: 0,
             blurred: 0,
             scale: 1.0,
             area: [0.0; 4],
@@ -1261,6 +1264,15 @@ impl<'t, 'a> Svg<'t, 'a> {
         };
         let fills = self.shared(fills);
         inner += &fills;
+        let blend = blend_css(n);
+        let opacity = n["opacity"].as_f64();
+        let isolates = blend.is_some()
+            || opacity.is_some()
+            || n["blendMode"] == "NORMAL"
+            || filter_effects(n).next().is_some();
+        // Nothing for a first mask or the clip to let its blended layers blend with: taking them
+        // apart would only show covered layers at antialiased edges.
+        let alone = isolates && inner.is_empty();
         let mut kids = Drawn::default();
         // A boolean operation's children are its operands, already merged into its geometry.
         if n["type"] != "BOOLEAN_OPERATION" {
@@ -1274,7 +1286,8 @@ impl<'t, 'a> Svg<'t, 'a> {
             let mut drawn = Vec::new();
             for c in n["children"].as_array().into_iter().flatten() {
                 if c["isMask"] == Json::Bool(true) && c["visible"] != Json::Bool(false) {
-                    if let Some((mask, held)) = masked.take() {
+                    if let Some((mask, mut held)) = masked.take() {
+                        held.parts.take_if(|_| alone && kids.svg.is_empty());
                         kids.push(held.within(&mask));
                     }
                     let id = self.id("m");
@@ -1295,12 +1308,20 @@ impl<'t, 'a> Svg<'t, 'a> {
                 if self.behind.is_some() {
                     // Pieces are shared apart, so that a mask or clip further out can still wrap each.
                     let mut parts = child.parts.take().unwrap_or_default();
+                    if parts.len() > 1 {
+                        self.pieces = self.pieces.saturating_add(parts.len());
+                        if self.pieces > MAX_PIECES {
+                            parts.clear();
+                        }
+                    }
                     let whole = parts.is_empty();
                     if whole {
                         parts.push((None, std::mem::take(&mut child.svg)));
                     }
                     for (blend, svg) in &mut parts {
-                        *svg = self.shared(std::mem::take(svg));
+                        if lone_ref(svg).is_none() {
+                            *svg = self.shared(std::mem::take(svg));
+                        }
                         let cut = (
                             svg.clone(),
                             self.holes.len(),
@@ -1326,15 +1347,14 @@ impl<'t, 'a> Svg<'t, 'a> {
             if let Some(b) = self.behind.as_mut() {
                 b.pop();
             }
-            if let Some((mask, held)) = masked {
+            if let Some((mask, mut held)) = masked {
+                held.parts.take_if(|_| alone && kids.svg.is_empty());
                 kids.push(held.within(&mask));
             }
             // Later blurs replace what they cover, here and in this node's own blur and fills.
             let mut cuts = std::collections::HashMap::new();
             for (body, from, bounds, blend) in drawn {
-                let id = body
-                    .strip_prefix("<use href=\"#")
-                    .and_then(|b| b.strip_suffix("\"/>"));
+                let id = lone_ref(&body);
                 if let (Some(id), Some(cut)) = (id, self.cut(&body, from, bounds, blend.as_deref()))
                 {
                     cuts.insert(id.to_string(), cut);
@@ -1358,6 +1378,7 @@ impl<'t, 'a> Svg<'t, 'a> {
                     self.defs,
                     "<clipPath id=\"{id}\"><path d=\"{d}\"/></clipPath>"
                 );
+                kids.parts.take_if(|_| alone);
                 kids = kids.within(&format!("clip-path=\"url(#{id})\""));
             }
         }
@@ -1374,23 +1395,37 @@ impl<'t, 'a> Svg<'t, 'a> {
             return out;
         }
         let mut attrs = String::new();
-        if let Some(o) = n["opacity"].as_f64() {
+        if let Some(o) = opacity {
             let _ = write!(attrs, " opacity=\"{}\"", num(o));
         }
-        let blend = blend_css(n);
-        attrs += &blend.as_deref().map(blend_style).unwrap_or_default();
-        if let Some(f) = self.effects(n) {
+        // What the renderer draws as Normal, or not at all, has nothing to blend.
+        let lifted = blend
+            .clone()
+            .filter(|b| !matches!(b.as_str(), "linear-burn" | "linear-dodge"))
+            .filter(|_| opacity != Some(0.0));
+        let effects = self.effects(n);
+        let mut style = blend.map(|b| format!("mix-blend-mode:{b}"));
+        // Opacity, effects and a drawn blend mode keep the blended layers in a node to
+        // themselves; so do Normal, which a container has instead of Pass through, and a blend
+        // mode drawn as Normal, but only when told to.
+        if out.parts.is_some()
+            && isolates
+            && lifted.is_none()
+            && opacity.is_none()
+            && effects.is_none()
+        {
+            style = Some(style.map_or(String::new(), |s| s + ";") + "isolation:isolate");
+        }
+        if let Some(style) = style {
+            let _ = write!(attrs, " style=\"{style}\"");
+        }
+        if let Some(f) = effects {
             let _ = write!(attrs, " filter=\"url(#{f})\"");
         }
-        // Blend mode Normal, which a container has instead of Pass through, keeps the blended
-        // layers in it to themselves, as opacity and effects do.
-        if attrs.is_empty() && out.parts.is_some() && n["blendMode"] == "NORMAL" {
-            attrs += " style=\"isolation:isolate\"";
-        }
         out.svg = format!("<g{attrs}>{}</g>\n", out.svg);
-        out.parts = match blend {
-            Some(_) => Some(vec![(blend, out.svg.clone())]),
-            None if !attrs.is_empty() => None,
+        out.parts = match lifted {
+            Some(_) => Some(vec![(lifted, out.svg.clone())]),
+            None if isolates => None,
             None => out.parts,
         };
         out
@@ -2031,12 +2066,7 @@ impl<'t, 'a> Svg<'t, 'a> {
 
     /// A filter for the node's visible shadows and blurs; background blur is drawn separately.
     fn effects(&mut self, n: &Json) -> Option<String> {
-        let list: Vec<&Json> = n["_r"]["effects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|e| visible(e) && is_filter_effect(e))
-            .collect();
+        let list: Vec<&Json> = filter_effects(n).collect();
         if list.is_empty() {
             return None;
         }
@@ -2194,7 +2224,18 @@ const MAX_TILES: f64 = 2.0;
 /// Layers one export may cut background blur outlines from.
 const MAX_CUTS: usize = 4096;
 
+/// Most pieces an export with a background blur shares apart, counted again at each container
+/// they leave: every backdrop and cut repeats them, and resvg stops at a million nodes. Past it a
+/// container is shared whole, so a mask or clip further out isolates its blended layers.
+const MAX_PIECES: usize = 512;
+
 /// `body` with each `<use>` reference whose id `map` has replaced by its value, in one pass.
+/// The id `body` refers to when it is one shared reference and nothing else.
+fn lone_ref(body: &str) -> Option<&str> {
+    let id = body.strip_prefix("<use href=\"#")?.strip_suffix("\"/>")?;
+    (!id.contains('"')).then_some(id)
+}
+
 fn swap_refs(body: &str, map: &std::collections::HashMap<String, String>) -> String {
     let mut parts = body.split("<use href=\"#");
     let mut out = parts.next().unwrap_or_default().to_string();
@@ -2224,6 +2265,11 @@ fn is_filter_effect(e: &Json) -> bool {
         e["type"].as_str(),
         Some("DROP_SHADOW" | "INNER_SHADOW" | "FOREGROUND_BLUR" | "LAYER_BLUR")
     )
+}
+
+fn filter_effects(n: &Json) -> impl Iterator<Item = &Json> {
+    let list = n["_r"]["effects"].as_array().into_iter().flatten();
+    list.filter(|e| visible(e) && is_filter_effect(e))
 }
 
 /// The radius of `n`'s first visible, nonzero background blur.
