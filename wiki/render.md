@@ -32,6 +32,6 @@ How figlens turns expanded nodes into SVG and raster images: text styles and gly
 
 ## Known rendering diagnostics
 
-Original-image reads enforce the shared per-image and per-scope [parsing budgets](parsing.md). These bound ZIP-decompressed source bytes, not decoded pixels or generated raster dimensions. Over-budget reads fail before output writing; ordinary image bytes and rendering remain unchanged below the limits.
+Original-image reads enforce the shared per-image and per-scope [parsing budgets](parsing.md) before output is written. A raster render refuses an output over 134,217,728 pixels or a drawn source image over 33,554,432 (no total); a bundle only lists an oversized composite as missing. SVG output has no pixel limit.
 
 What the renderer reports as skipped or approximated, how `export`/bundle warnings carry it, and measuring a warned layer with `export --hide`: [render diagnostics](render-diagnostics.md), loaded with the `bundle` topic.
