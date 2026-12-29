@@ -1347,8 +1347,15 @@ fn a_blended_layer_in_a_mask_or_a_clip_blends_with_what_is_behind() {
     );
     assert_eq!(draw(vec![mask("ALPHA"), solid(), multiply()]).1, black);
     // A container that isolates its layers keeps them to itself.
-    let isolated = group(json!({"blendMode": "NORMAL"}), vec![multiply()]);
-    assert_eq!(draw(vec![mask("ALPHA"), isolated]).1, [0, 255, 0, 255]);
+    let isolated = |children| group(json!({"blendMode": "NORMAL"}), children);
+    for children in [
+        vec![mask("ALPHA"), isolated(vec![multiply()])],
+        vec![isolated(vec![mask("ALPHA"), multiply()])],
+        vec![isolated(vec![group(clip(), vec![multiply()])])],
+        vec![isolated(vec![multiply()])],
+    ] {
+        assert_eq!(draw(children).1, [0, 255, 0, 255]);
+    }
     // Without a blended layer a mask stays one group.
     let (svg, _) = draw(vec![
         mask("ALPHA"),

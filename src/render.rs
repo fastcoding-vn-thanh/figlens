@@ -1366,12 +1366,15 @@ impl<'t, 'a> Svg<'t, 'a> {
         if let Some(f) = self.effects(n) {
             let _ = write!(attrs, " filter=\"url(#{f})\"");
         }
+        // Blend mode Normal, which a container has instead of Pass through, keeps the blended
+        // layers in it to themselves, as opacity and effects do.
+        if attrs.is_empty() && out.parts.is_some() && n["blendMode"] == "NORMAL" {
+            attrs += " style=\"isolation:isolate\"";
+        }
         out.svg = format!("<g{attrs}>{}</g>\n", out.svg);
         out.parts = match blend {
             Some(_) => Some(vec![(blend, out.svg.clone())]),
-            // Opacity and effects isolate a node's layers, and so does blend mode Normal, which
-            // a container has instead of Pass through.
-            None if !attrs.is_empty() || n["blendMode"] == "NORMAL" => None,
+            None if !attrs.is_empty() => None,
             None => out.parts,
         };
         out
