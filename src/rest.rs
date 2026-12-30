@@ -2233,6 +2233,16 @@ pub(crate) fn alias(binding: &Json) -> Option<Json> {
     Some(json!({ "type": "VARIABLE_ALIAS", "id": id }))
 }
 
+/// The aliases bound on an effect (or a paint's color), each with its REST name. A blur has only a
+/// radius to bind: one that was a shadow can keep the bindings of its other values.
+fn effect_vars(e: &Json) -> impl Iterator<Item = (&'static str, Json)> + '_ {
+    let blur = e["type"].as_str().is_some_and(|t| t.ends_with("_BLUR"));
+    EFFECT_VARS
+        .iter()
+        .filter(move |(_, name, _)| !blur || *name == "radius")
+        .filter_map(|(var, name, _)| Some((*name, alias(&e[*var])?)))
+}
+
 /// Aliases bound anywhere in a paint or effect list (colors, gradient stops, an effect's lengths),
 /// each once.
 fn paint_aliases(list: Option<&Json>) -> Vec<Json> {
@@ -2241,11 +2251,9 @@ fn paint_aliases(list: Option<&Json>) -> Vec<Json> {
     let mut seen = std::collections::HashSet::new();
     for p in list.and_then(Json::as_array).into_iter().flatten() {
         let stops = p["stopsVar"].as_array().into_iter().flatten();
-        for a in EFFECT_VARS
-            .iter()
-            .map(|(var, ..)| &p[*var])
-            .chain(stops.map(|s| &s["colorVar"]))
-            .filter_map(alias)
+        for a in effect_vars(p)
+            .map(|(_, a)| a)
+            .chain(stops.filter_map(|s| alias(&s["colorVar"])))
         {
             if seen.insert(a.to_string()) {
                 out.push(a);
@@ -2361,16 +2369,11 @@ fn effect(e: &Json) -> Json {
     };
     let mut out =
         json!({ "type": kind, "visible": e["visible"] != json!(false), "radius": e["radius"] });
-    let blur = kind.ends_with("_BLUR");
-    let bound: Obj = EFFECT_VARS
-        .iter()
-        .filter(|(_, name, _)| !blur || *name == "radius")
-        .filter_map(|(var, name, _)| Some(((*name).to_owned(), alias(&e[*var])?)))
-        .collect();
+    let bound: Obj = effect_vars(e).map(|(n, a)| (n.to_owned(), a)).collect();
     if !bound.is_empty() {
         out["boundVariables"] = Json::Object(bound);
     }
-    if blur {
+    if kind.ends_with("_BLUR") {
         if e["blurOpType"].is_string() {
             out["blurType"] = e["blurOpType"].clone();
         }
@@ -4893,9 +4896,9 @@ mod tests {
         let shadow = json!({ "type": "DROP_SHADOW", "colorVar": var(1), "radiusVar": var(2),
             "spreadVar": var(3), "xVar": var(4), "yVar": var(5) });
         // An unbound value has no alias. A second effect repeats a variable. A blur that was a
-        // shadow can keep its offset's binding, which a blur does not have.
+        // shadow can keep the bindings of its color and offset, which a blur does not have.
         let blur = json!({ "type": "FOREGROUND_BLUR", "blurOpType": "NORMAL", "radiusVar": var(2),
-            "xVar": var(4),
+            "colorVar": var(6), "xVar": var(7),
             "spreadVar": { "dataType": "FLOAT", "value": { "floatValue": 1.0 } } });
         assert_eq!(
             effect(&shadow)["boundVariables"],
