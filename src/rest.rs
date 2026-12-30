@@ -2,7 +2,7 @@
 //! kiwi fields are renamed and reshaped into the REST fields design-to-code reads.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value as Json, json};
 
@@ -181,15 +181,9 @@ impl Budget<'_> {
     }
 }
 
-fn build(
-    tree: &Tree,
-    root: &str,
-    render: bool,
-    budget: Option<&Budget>,
-) -> Result<Json, crate::FigError> {
+/// Library style key → the ids of its copies in this file, lowest first.
+fn library_styles(tree: &Tree) -> HashMap<String, Vec<String>> {
     let mut styles: HashMap<String, Vec<String>> = HashMap::new();
-    let mut dev_status = HashMap::new();
-    let mut categories = HashMap::new();
     for (id, node) in tree.nodes.file_wide() {
         if let (Some(_), Some(key)) = (node.get("styleType"), node.get("key")) {
             styles
@@ -197,6 +191,52 @@ fn build(
                 .or_default()
                 .push(id.clone());
         }
+    }
+    // The map has no order; without one, equal copies would resolve differently on each run.
+    for copies in styles.values_mut() {
+        copies.sort_by_key(|id| variable_order(id));
+    }
+    styles
+}
+
+/// The `fillPaints` of the stored nodes `ids`, with a linked fill style's paints as `nodes`
+/// reports them: what `render` draws of the sections around an exported one.
+pub(crate) fn stored_fills(tree: &Tree, ids: &[String]) -> Vec<Json> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let b = Builder {
+        tree,
+        ex: Expansion {
+            nodes: HashMap::new(),
+            children: HashMap::new(),
+        },
+        base: Mat::IDENTITY,
+        vars: variables(tree),
+        styles: library_styles(tree),
+        dev_status: HashMap::new(),
+        render: true,
+        budget: None,
+    };
+    ids.iter()
+        .map(|id| {
+            let mut k = object(to_json(tree.nodes[id]));
+            b.apply_paint_styles(&mut k, &context(tree, &b.vars, id));
+            k.remove("fillPaints").unwrap_or_default()
+        })
+        .collect()
+}
+
+fn build(
+    tree: &Tree,
+    root: &str,
+    render: bool,
+    budget: Option<&Budget>,
+) -> Result<Json, crate::FigError> {
+    let styles = library_styles(tree);
+    let mut dev_status = HashMap::new();
+    let mut categories = HashMap::new();
+    for (_, node) in tree.nodes.file_wide() {
         // Each page records the Ready for dev status of its frames and sections.
         if let Some(kiwi_schema::Value::Array(entries)) =
             node.get("handoffStatusMap").and_then(|m| m.get("entries"))
@@ -216,10 +256,6 @@ fn build(
         if let Some(stored) = node.get("annotationCategories") {
             categories.extend(annotations::categories(&to_json(stored)));
         }
-    }
-    // The map has no order; without one, equal copies would resolve differently on each run.
-    for copies in styles.values_mut() {
-        copies.sort_by_key(|id| variable_order(id));
     }
     // Every expansion under a selected stored root is emitted, so expansion can stop early too.
     let ex = if budget.is_some_and(|b| b.compact) {
@@ -593,13 +629,36 @@ impl Builder<'_, '_> {
                 k.insert(field.into(), v);
             }
         }
-        for data in ["textData", "vectorData"] {
+        // Only the rows in use, since each takes a copy. REST lists no region paints, so those are
+        // copied for the renderer alone.
+        for (data, ids) in [
+            (
+                "textData",
+                at(k, "textData")["characterStyleIDs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Json::as_u64)
+                    .collect::<HashSet<_>>(),
+            ),
+            (
+                "vectorData",
+                at(k, "fillGeometry")
+                    .as_array()
+                    .filter(|_| self.render)
+                    .into_iter()
+                    .flatten()
+                    .map(|g| g["styleID"].as_u64().unwrap_or(0))
+                    .collect(),
+            ),
+        ] {
             for e in k
                 .get_mut(data)
                 .and_then(|d| d.get_mut("styleOverrideTable"))
                 .and_then(Json::as_array_mut)
                 .into_iter()
                 .flatten()
+                .filter(|e| e["styleID"].as_u64().is_some_and(|id| ids.contains(&id)))
                 .filter_map(Json::as_object_mut)
             {
                 let refs = self.style_refs(e);
@@ -2020,7 +2079,6 @@ mod tests {
     #[test]
     fn a_style_with_several_copies_always_resolves_to_the_same_one() {
         use kiwi_schema::Value as K;
-        use std::collections::HashSet;
         let object = |fields: Vec<(&'static str, K<'static>)>| {
             K::Object("Test", fields.into_iter().collect())
         };
@@ -2583,6 +2641,13 @@ mod tests {
             ])
         };
         let (fill, stroke, range) = (style(0.25), style(0.5), style(0.75));
+        let row = |id, style| {
+            object(vec![
+                ("styleID", K::UInt(id)),
+                ("fillPaints", paint(1.0)),
+                ("styleIdForFill", guid(style)),
+            ])
+        };
         let text = object(vec![
             ("type", K::Enum("NodeType", "TEXT")),
             ("fillPaints", paint(1.0)),
@@ -2594,25 +2659,12 @@ mod tests {
                 object(vec![
                     ("characters", K::String("ab".into())),
                     ("characterStyleIDs", K::Array(vec![K::UInt(0), K::UInt(1)])),
-                    (
-                        "styleOverrideTable",
-                        K::Array(vec![object(vec![
-                            ("styleID", K::UInt(1)),
-                            ("fillPaints", paint(1.0)),
-                            ("styleIdForFill", guid(3)),
-                        ])]),
-                    ),
+                    ("styleOverrideTable", K::Array(vec![row(1, 3), row(5, 3)])),
                 ]),
             ),
         ]);
         // Region 1 applies a style; region 2 and both paints apply one the file does not hold.
-        let region = |id, style| {
-            object(vec![
-                ("styleID", K::UInt(id)),
-                ("fillPaints", paint(1.0)),
-                ("styleIdForFill", guid(style)),
-            ])
-        };
+        // Nothing uses row 5, here and in the text, so no style is copied into it.
         let vector = object(vec![
             ("type", K::Enum("NodeType", "VECTOR")),
             ("fillPaints", paint(1.0)),
@@ -2620,10 +2672,17 @@ mod tests {
             ("styleIdForFill", guid(4)),
             ("styleIdForStrokeFill", guid(4)),
             (
+                "fillGeometry",
+                K::Array(vec![
+                    object(vec![("styleID", K::UInt(1))]),
+                    object(vec![("styleID", K::UInt(2))]),
+                ]),
+            ),
+            (
                 "vectorData",
                 object(vec![(
                     "styleOverrideTable",
-                    K::Array(vec![region(1, 3), region(2, 4)]),
+                    K::Array(vec![row(1, 3), row(2, 4), row(5, 3)]),
                 )]),
             ),
         ]);
@@ -2649,12 +2708,13 @@ mod tests {
         let r = &n["_r"];
         assert_eq!(red(&r["fillPaints"]), 0.25);
         assert_eq!(red(&r["styleOverrideTable"][0]["fillPaints"]), 0.75);
+        assert_eq!(red(&r["styleOverrideTable"][1]["fillPaints"]), 1.0);
         let doc = render_nodes(&tree, "1:2");
         let n = &doc["document"];
         assert_eq!([red(&n["fills"]), red(&n["strokes"])], [1.0, 1.0]);
         let regions = &n["_r"]["vectorStyles"];
-        let regions = [0, 1].map(|i| red(&regions[i]["fillPaints"]));
-        assert_eq!(regions, [0.75, 1.0]);
+        let regions = [0, 1, 2].map(|i| red(&regions[i]["fillPaints"]));
+        assert_eq!(regions, [0.75, 1.0, 1.0]);
     }
 
     #[test]

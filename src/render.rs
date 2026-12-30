@@ -1374,6 +1374,7 @@ impl<'t, 'a> Svg<'t, 'a> {
         } else if n["type"] != "SECTION" {
             return self;
         }
+        let mut sections = Vec::new();
         while n["type"] == "SECTION"
             && let Some(parent) = self
                 .tree
@@ -1391,9 +1392,10 @@ impl<'t, 'a> Svg<'t, 'a> {
             ) {
                 break;
             }
-            layers.push(crate::to_json(node)["fillPaints"].clone());
+            sections.push(parent.clone());
             id = parent;
         }
+        layers.extend(crate::rest::stored_fills(self.tree, &sections));
         for p in layers
             .iter()
             .rev()
