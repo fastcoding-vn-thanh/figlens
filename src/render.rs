@@ -1899,7 +1899,7 @@ impl<'t, 'a> Svg<'t, 'a> {
                         None => (bytes, 0),
                     };
                     // The pattern already clips its tile. Explicit cover geometry avoids usvg's
-                    // extra slice clip, which resvg truncates to the outer canvas inside patterns;
+                    // extra slice clip, which resvg before 0.51 cut to the outer canvas inside patterns;
                     // explicit fit geometry lets a fitted image share its embedded copy.
                     let (iw, ih, x, y, aspect) = if aspect != "none" {
                         match image_size(&bytes) {
@@ -2394,12 +2394,16 @@ impl<'t, 'a> Svg<'t, 'a> {
         let mut under = Vec::new();
         let mut over = Vec::new();
         let mut blur = None;
+        // resvg rounds an offset to whole pixels, a half away from the node: that moves a shadow
+        // without blur past the export's edge. Rasterized, a half goes toward the node instead.
+        let scale = self.mips.is_some().then_some(self.scale);
+        let offset = |v: &Json| {
+            let v = v.as_f64().unwrap_or(0.0);
+            num(scale.map_or(v, |s| ((v * s).abs() - 0.5).ceil().max(0.0).copysign(v) / s))
+        };
         for (i, e) in list.iter().enumerate() {
             let sd = num(e["radius"].as_f64().unwrap_or(0.0) / 2.0);
-            let (dx, dy) = (
-                num(e["offset"]["x"].as_f64().unwrap_or(0.0)),
-                num(e["offset"]["y"].as_f64().unwrap_or(0.0)),
-            );
+            let (dx, dy) = (offset(&e["offset"]["x"]), offset(&e["offset"]["y"]));
             let spread = e["spread"].as_f64().unwrap_or(0.0);
             // Figma's own SVG export: shadows start from the node's alpha made hard (any
             // coverage counts as full), and are colored by a matrix.
@@ -2726,9 +2730,10 @@ fn pixmap_naming(
     images: &HashMap<String, Vec<u8>>,
 ) -> Result<resvg::tiny_skia::Pixmap, String> {
     // Images are embedded as data: URLs; never let an href read a file from disk.
-    let mut options = resvg::usvg::Options::default();
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
+    let options = resvg::usvg::Options::default();
+    let mut resolvers = resvg::usvg::Resolvers::default();
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    let tree = resvg::usvg::Tree::from_str(svg, &options, &resolvers).map_err(|e| e.to_string())?;
     let size = tree.size().to_int_size();
     checked_pixel_size(
         f64::from(size.width()),
