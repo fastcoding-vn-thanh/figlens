@@ -182,10 +182,23 @@ impl Budget<'_> {
 }
 
 /// Library style key → the ids of its copies in this file, lowest first.
-fn library_styles(tree: &Tree) -> HashMap<String, Vec<String>> {
-    let mut styles: HashMap<String, Vec<String>> = HashMap::new();
+pub(crate) type Styles = HashMap<String, Vec<String>>;
+
+fn library_styles(tree: &Tree) -> Styles {
+    library_styles_within(tree, &mut |_| true).unwrap_or_default()
+}
+
+/// `library_styles`, asking `charge` for each copy's bytes first; `None` when it refuses.
+pub(crate) fn library_styles_within(
+    tree: &Tree,
+    charge: &mut impl FnMut(usize) -> bool,
+) -> Option<Styles> {
+    let mut styles = Styles::new();
     for (id, node) in tree.nodes.file_wide() {
         if let (Some(_), Some(key)) = (node.get("styleType"), node.get("key")) {
+            if !charge(96 + key.as_string().len() + id.len()) {
+                return None;
+            }
             styles
                 .entry(key.as_string().to_owned())
                 .or_default()
@@ -196,7 +209,21 @@ fn library_styles(tree: &Tree) -> HashMap<String, Vec<String>> {
     for copies in styles.values_mut() {
         copies.sort_by_key(|id| variable_order(id));
     }
-    styles
+    Some(styles)
+}
+
+/// The style node in this file that a `styleIdFor*` value names: a local style, or the copy of
+/// a library one, of the same version when there is one.
+pub(crate) fn style_id(tree: &Tree, styles: &Styles, r: &Json) -> Option<String> {
+    let Some(key) = r["assetRef"]["key"].as_str() else {
+        return guid(&r["guid"]).filter(|id| tree.nodes.contains_key(id));
+    };
+    let ids = styles.get(key)?;
+    let version = r["assetRef"]["version"].as_str();
+    ids.iter()
+        .find(|id| tree.nodes[*id].get("version").map(|v| v.as_string()) == version)
+        .or(ids.first())
+        .cloned()
 }
 
 /// The `fillPaints` of the stored nodes `ids`, with a linked fill style's paints as `nodes`
@@ -549,8 +576,7 @@ struct Builder<'t, 'a> {
     ex: Expansion,
     base: Mat,
     vars: Vars,
-    /// Library style key → the ids of its copies in this file, lowest first.
-    styles: HashMap<String, Vec<String>>,
+    styles: Styles,
     /// Keep each node's render input (`_r`) in the output.
     render: bool,
     budget: Option<&'t Budget<'t>>,
@@ -569,20 +595,7 @@ impl Builder<'_, '_> {
             ("styleIdForEffect", "effect"),
             ("styleIdForGrid", "grid"),
         ] {
-            let r = at(k, kiwi);
-            let id = match r["assetRef"]["key"].as_str() {
-                Some(key) => self.styles.get(key).and_then(|ids| {
-                    let version = r["assetRef"]["version"].as_str();
-                    ids.iter()
-                        .find(|id| {
-                            self.tree.nodes[*id].get("version").map(|v| v.as_string()) == version
-                        })
-                        .or(ids.first())
-                        .cloned()
-                }),
-                None => guid(&r["guid"]).filter(|id| self.tree.nodes.contains_key(id)),
-            };
-            if let Some(id) = id {
+            if let Some(id) = style_id(self.tree, &self.styles, at(k, kiwi)) {
                 out.insert(rest.into(), json!(id));
             }
         }

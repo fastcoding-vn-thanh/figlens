@@ -1078,6 +1078,7 @@ fn a_paint_scan_is_charged_even_when_nothing_links() {
         &mut roomy,
         Some((&mut unverified, &mut unread)),
         None,
+        None,
     );
     // 600 paints and 1,200 stops were visited and paid for although nothing linked.
     assert_eq!(
@@ -1095,6 +1096,7 @@ fn a_paint_scan_is_charged_even_when_nothing_links() {
                 &mut tight,
                 Some((&mut unverified, &mut unread)),
                 None,
+                None,
             )
             .is_none(),
             tight.stop
@@ -1111,6 +1113,7 @@ fn a_paint_scan_is_charged_even_when_nothing_links() {
             None,
             &mut late,
             Some((&mut unverified, &mut unread)),
+            None,
             None,
         )
         .is_none()
@@ -2136,7 +2139,7 @@ fn a_field_estimate_with_little_work_left_spends_it_and_stops_the_side() {
     for work in [1, 100] {
         let mut b = bounds(work);
         let mut unread = 0;
-        assert!(effective(&tree, "0:2", None, &mut b, &mut unread, false).is_none());
+        assert!(effective(&tree, "0:2", None, &mut b, &mut unread, |_| true).is_none());
         assert_eq!(
             (b.work, b.stop, unread),
             (0, Some(crate::expand::Stop::Work), 0)
@@ -2967,4 +2970,157 @@ fn a_library_variable_resource_is_named_from_its_cached_copy() {
             vec!["0:2".to_owned()]
         )
     );
+}
+
+#[test]
+fn variables_and_images_come_from_the_linked_style_as_in_nodes() {
+    let local = |id: u32| obj(vec![("guid", guid(id))]);
+    let library = |version: &'static str| {
+        obj(vec![(
+            "assetRef",
+            obj(vec![
+                ("key", K::String("brand".into())),
+                ("version", K::String(version.into())),
+            ]),
+        )])
+    };
+    let image = |hash: &'static str| {
+        K::Array(vec![obj(vec![
+            ("type", K::Enum("PaintType", "IMAGE")),
+            ("image", obj(vec![("hash", K::String(hash.into()))])),
+        ])])
+    };
+    let plain = || K::Array(vec![obj(vec![("type", K::Enum("PaintType", "SOLID"))])]);
+    let style = |id, paints, more: Vec<(&'static str, K<'static>)>| {
+        let mut fields = vec![
+            ("styleType", K::Enum("StyleType", "FILL")),
+            ("fillPaints", paints),
+        ];
+        fields.extend(more);
+        node(id, Some(1), "RECTANGLE", "Style", fields)
+    };
+    let copy = |version: &'static str| {
+        vec![
+            ("key", K::String("brand".into())),
+            ("version", K::String(version.into())),
+        ]
+    };
+    // Every layer stores a paint bound to 40; its style says something else.
+    let layer = |id, style: K<'static>| {
+        let fields = vec![("fillPaints", solid(40)), ("styleIdForFill", style)];
+        node(id, Some(3), "RECTANGLE", "Layer", fields)
+    };
+    let row = |sid: u32, style: K<'static>, paints: Option<K<'static>>| {
+        let mut fields = vec![("styleID", K::UInt(sid)), ("styleIdForFill", style)];
+        fields.extend(paints.map(|p| ("fillPaints", p)));
+        obj(fields)
+    };
+    let table = || {
+        let next = obj(vec![("styleID", K::UInt(2)), ("fillPaints", solid(43))]);
+        K::Array(vec![
+            row(1, local(11), Some(solid(40))),
+            // The library style has a copy here, so the next row of its styleID never paints.
+            row(2, library("v2"), None),
+            next,
+        ])
+    };
+    let text = obj(vec![
+        ("characters", K::String("ab".into())),
+        ("characterStyleIDs", K::Array(vec![K::UInt(1), K::UInt(2)])),
+        ("styleOverrideTable", table()),
+    ]);
+    let regions = [1, 2].map(|s| obj(vec![("styleID", K::UInt(s))])).to_vec();
+    let variable = |id| node(id, Some(1), "VARIABLE", "Color", vec![]);
+    let message = obj(vec![(
+        "nodeChanges",
+        K::Array(vec![
+            node(0, None, "DOCUMENT", "Document", vec![]),
+            node(1, Some(0), "CANVAS", "Internal", vec![]),
+            node(2, Some(0), "CANVAS", "Page", vec![]),
+            node(3, Some(2), "SYMBOL", "Card", vec![]),
+            style(11, solid(41), vec![]),
+            style(12, plain(), vec![]),
+            style(13, image("new"), vec![]),
+            style(14, solid(43), copy("v1")),
+            style(15, solid(42), copy("v2")),
+            variable(40),
+            variable(41),
+            variable(42),
+            variable(43),
+            layer(20, local(11)),
+            layer(21, local(12)),
+            layer(22, local(13)),
+            layer(23, library("v2")),
+            // Not in this file, so the stored paint stays.
+            layer(24, local(99)),
+            node(
+                25,
+                Some(3),
+                "RECTANGLE",
+                "Outlined",
+                vec![
+                    ("strokePaints", solid(40)),
+                    ("styleIdForStrokeFill", local(11)),
+                ],
+            ),
+            node(26, Some(3), "TEXT", "Label", vec![("textData", text)]),
+            node(
+                27,
+                Some(3),
+                "VECTOR",
+                "Shape",
+                vec![
+                    ("vectorData", obj(vec![("styleOverrideTable", table())])),
+                    ("fillGeometry", K::Array(regions)),
+                ],
+            ),
+            instance(30, 2, "Use", 3, vec![]),
+        ]),
+    )]);
+    let tree = Tree::new(&message);
+    let index = build(&tree, "0:0", bounds(WORK));
+    let used = |id: &str, relation: &str| {
+        let mut r = req(id);
+        r.outgoing = true;
+        r.relations = vec![relation.into()];
+        let out = run(&index, &r).unwrap();
+        let edges = out["results"].as_array().unwrap().iter();
+        edges
+            .map(|e| e["target"]["resource"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let variables = |id: &str| used(id, "binds_variable");
+    let v = |id: u32| format!("VariableID:0:{id}");
+    for (id, expected) in [
+        (20, vec![v(41)]),
+        (21, vec![]),
+        (22, vec![]),
+        (23, vec![v(42)]),
+        (24, vec![v(40)]),
+        (25, vec![v(41)]),
+        (26, vec![v(41), v(42)]),
+        (27, vec![v(41), v(42)]),
+    ] {
+        for id in [format!("0:{id}"), format!("I0:30;0:{id}")] {
+            assert_eq!(variables(&id), expected, "{id}");
+            // `nodes` lists the same, but no vector regions, and text rows that never paint too.
+            let data = crate::rest::resolve_render_nodes(&tree, &id).unwrap();
+            let mut listed = Vec::new();
+            crate::variables::aliases(&data["document"]["boundVariables"], &mut listed);
+            listed.retain(|l| *l != v(43));
+            if !id.ends_with(":27") {
+                assert_eq!(listed, expected, "{id}");
+            }
+        }
+    }
+    assert_eq!(used("0:22", "uses_image"), ["image:new"]);
+    // When the scan for library styles did not fit, their paints are unread, not the stored ones.
+    for (id, found, missed) in [("0:20", 1, 0), ("0:23", 0, 1)] {
+        let (mut unverified, mut unread) = (0, 0);
+        let gaps = Some((&mut unverified, &mut unread));
+        let mut b = bounds(WORK);
+        let edges = extract(&tree, id, "RECTANGLE", None, &mut b, gaps, None, None).unwrap();
+        let bound = edges.iter().filter(|e| e.relation == "binds_variable");
+        assert_eq!((bound.count(), unread), (found, missed), "{id}");
+    }
 }

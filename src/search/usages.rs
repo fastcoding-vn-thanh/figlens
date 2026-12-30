@@ -10,6 +10,7 @@ use serde_json::{Map, Value as Json, json};
 
 use super::{Index, Record, kiwi_name, short_hash};
 use crate::expand::{Bounds, Expanded, json_bytes, kiwi_bytes, parent_of, plugin_type, sum_while};
+use crate::rest::Styles;
 use crate::{ErrorKind, FigError, Tree, guid_key, to_json};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -149,6 +150,15 @@ pub(crate) fn libraries(tree: &Tree, bounds: &mut Bounds) -> Option<Libraries> {
     Some(out)
 }
 
+/// `rest::library_styles` with every node visit and kept copy charged first; `None` when
+/// `bounds` ran out.
+pub(crate) fn styles(tree: &Tree, bounds: &mut Bounds) -> Option<Styles> {
+    if !bounds.charge(tree.nodes.len(), 0) {
+        return None;
+    }
+    crate::rest::library_styles_within(tree, &mut |bytes| bounds.charge(1, bytes))
+}
+
 fn text<'a>(node: &'a kiwi_schema::Value<'_>, field: &str) -> Option<&'a str> {
     Some(node.get(field)?.as_string()).filter(|s| !s.is_empty())
 }
@@ -157,6 +167,7 @@ fn text<'a>(node: &'a kiwi_schema::Value<'_>, field: &str) -> Option<&'a str> {
 /// when `bounds` ran out first. Prototype links the record inherits from its component
 /// definition are not verified to apply, so they are counted in `gaps.0` (unverified), not
 /// kept; a binding field too large to read is counted in `gaps.1` (unread).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract(
     tree: &Tree,
     id: &str,
@@ -165,6 +176,7 @@ pub(crate) fn extract(
     bounds: &mut Bounds,
     gaps: Option<(&mut usize, &mut usize)>,
     libraries: Option<&Libraries>,
+    styles: Option<&Styles>,
 ) -> Option<Vec<Edge>> {
     let mut out: Vec<Edge> = Vec::new();
     // Library references are pushed where each use is read, between other relations' edges.
@@ -295,7 +307,7 @@ pub(crate) fn extract(
             return None;
         }
     }
-    let mut fields = effective(tree, id, e, bounds, unread, false)?;
+    let mut fields = effective(tree, id, e, bounds, unread, |_| true)?;
     // A text range row applies where a character uses its styleID. Its style reference is the
     // last row of that styleID, as in `rest::text_overrides`; its paints are the first row of
     // that styleID with fill paints or a fill style, as `render` draws them. Each row keeps only
@@ -319,7 +331,7 @@ pub(crate) fn extract(
                 .iter()
                 .map(|row| {
                     let sid = row["styleID"].as_u64();
-                    match paints_fill(tree, row) {
+                    match paints_fill(tree, styles, row) {
                         Some(true) => active(sid) && painted.insert(sid),
                         Some(false) => active(sid) && !painted.contains(&sid),
                         None => false,
@@ -364,7 +376,7 @@ pub(crate) fn extract(
                         .binary_search_by(|u| u.as_u64().cmp(&Some(sid)))
                         .is_ok()
                 });
-                let used = match paints_fill(tree, row) {
+                let used = match paints_fill(tree, styles, row) {
                     Some(true) => active && seen.insert(sid),
                     Some(false) => active && !seen.contains(&sid),
                     None => false,
@@ -372,6 +384,29 @@ pub(crate) fn extract(
                 if !used {
                     *row = Json::Null;
                 }
+            }
+        }
+    }
+    // A linked style's paints replace the stored copies, as in `rest::Builder::apply_paint_styles`.
+    for (style, paints) in [
+        ("styleIdForFill", "fillPaints"),
+        ("styleIdForStrokeFill", "strokePaints"),
+    ] {
+        if let Some(r) = fields.get(style)
+            && let Some(v) = style_paints(tree, styles, r, bounds, unread)?
+        {
+            fields.insert(paints.into(), v);
+        }
+    }
+    for table in STYLED {
+        let rows = fields
+            .get_mut(table)
+            .and_then(|t| t["styleOverrideTable"].as_array_mut());
+        for row in rows.into_iter().flatten().filter_map(Json::as_object_mut) {
+            if let Some(r) = row.get("styleIdForFill")
+                && let Some(v) = style_paints(tree, styles, r, bounds, unread)?
+            {
+                row.insert("fillPaints".into(), v);
             }
         }
     }
@@ -427,7 +462,9 @@ pub(crate) fn extract(
         .and_then(|r| crate::rest::guid(&r["guid"]))
         .filter(|g| tree.nodes.contains_key(g))
     {
-        let maps = effective(tree, &style, None, bounds, unread, true)?;
+        let maps = effective(tree, &style, None, bounds, unread, |k| {
+            k.ends_with("ConsumptionMap")
+        })?;
         if !prepay_aliases(&maps, bounds) {
             return None;
         }
@@ -700,18 +737,42 @@ fn alias_bytes(v: &Json, left: &mut usize) -> usize {
 
 /// Whether a style table row paints its range or region: with its own fill paints, or with a fill
 /// style's (`rest::Builder::apply_paint_styles`), beside which Figma may store none in the row.
-/// `Some(false)` when that style may have no paints in this file, a library style above all: a
-/// later row of the same styleID can then paint instead.
-fn paints_fill(tree: &Tree, row: &Json) -> Option<bool> {
+/// `Some(false)` when that style has no paints in this file, as a library style without a copy:
+/// a later row of the same styleID can then paint instead.
+fn paints_fill(tree: &Tree, styles: Option<&Styles>, row: &Json) -> Option<bool> {
     let style = &row["styleIdForFill"];
     if row["fillPaints"].is_array() {
         return Some(true);
     }
-    if style["assetRef"]["key"].is_string() {
-        return Some(false);
+    // A fill detached from its style keeps Figma's unset id.
+    if !style["assetRef"]["key"].is_string() {
+        crate::rest::node_guid(&style["guid"])?;
     }
-    let local = tree.nodes.get(&crate::rest::node_guid(&style["guid"])?);
-    Some(local.is_some_and(|n| n.get("fillPaints").is_some()))
+    let id = crate::rest::style_id(tree, styles.unwrap_or(&Styles::new()), style);
+    Some(id.is_some_and(|id| tree.nodes[&id].get("fillPaints").is_some()))
+}
+
+/// The paints of the style `r` names, read and charged like a node's own: empty when nothing in
+/// them links anything, `Some(None)` when this file has none and the stored paints stay. Without
+/// `styles` a library style's paints are unknown: left out and counted unread.
+fn style_paints(
+    tree: &Tree,
+    styles: Option<&Styles>,
+    r: &Json,
+    bounds: &mut Bounds,
+    unread: &mut usize,
+) -> Option<Option<Json>> {
+    if styles.is_none() && r["assetRef"]["key"].is_string() {
+        *unread += 1;
+        return Some(Some(json!([])));
+    }
+    let Some(id) = crate::rest::style_id(tree, styles.unwrap_or(&Styles::new()), r)
+        .filter(|id| tree.nodes[id].get("fillPaints").is_some())
+    else {
+        return Some(None);
+    };
+    let mut fields = effective(tree, &id, None, bounds, unread, |k| k == "fillPaints")?;
+    Some(Some(fields.remove("fillPaints").unwrap_or(json!([]))))
 }
 
 /// Estimated bytes of the fill paints in `tables`' rows, walking at most `left`: a visit for
@@ -738,7 +799,7 @@ fn effective(
     e: Option<&Expanded>,
     bounds: &mut Bounds,
     unread: &mut usize,
-    maps_only: bool,
+    wanted: fn(&str) -> bool,
 ) -> Option<Map<String, Json>> {
     let node = tree.nodes.get(e.map_or(id, |e| e.source.as_str()));
     let mut out = Map::new();
@@ -746,7 +807,7 @@ fn effective(
         .iter()
         .chain(&STYLES)
         .chain(["textData", "vectorData"].iter())
-        .filter(|k| !maps_only || k.ends_with("ConsumptionMap"))
+        .filter(|k| wanted(k))
     {
         let own = e.and_then(|e| e.props.get(*key));
         let value = match (own, node.and_then(|n| n.get(key))) {
