@@ -210,6 +210,8 @@ figlens index relocate <sourceId> new/design.fig --id <workspaceId>
 figlens index refresh --id <workspaceId>
 ```
 
+一次索引搜尋最多讀取 100,000 個圖層，實例內的圖層也計算在內。若回應中有 `searchable: false`，請改為索引需要的頁面或 frame，或不用索引直接搜尋檔案。
+
 MCP：`index` 的 prepare 會回傳一個 job；輪詢 `jobs` 直到 `succeeded`，再用回應中的 `workspaceId` 搜尋。
 
 ```json
@@ -238,7 +240,7 @@ Pi、OpenCode 和 OMP 透過各自的 opt-in 入口使用同一個索引，works
 - **視覺 profile。** `figlens models configure siglip-base --model DIR` 以同樣方式檢查 google/siglip-base-patch16-224 的修訂版 `7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed`（Apache-2.0；`config.json`, `preprocessor_config.json`, `model.safetensors`），並登記為視覺搜尋使用的圖片模型。
 - **圖片查詢（實驗性）。** `figlens search --workspace DIR --image shot.png` 依外觀排序 workspace 的單元；`--image-ref '{"sourceId":…,"snapshotId":…,"nodeId":…}'` 改用某個結果已儲存的渲染，`--crop x,y,w,h` 可裁切兩者。加上查詢文字即為 `hybrid`。視覺層由 `figlens index visual` 建立（搜尋不會建立，單一 `.fig` 搜尋會拒絕圖片）。沒有圖片 profile 或它失敗時，只依像素雜湊排序，`query.usedModes` 會註明。查詢圖片不會被儲存。排序規則仍在驗證中，請把結果當作線索。MCP：`search` 的 `image`（root 內的路徑）、`imageRef`、`crop`。
 - **模式。** `semantic` 依每個圖層在名稱、文字、元件屬性或所在範圍中最相符的片段排序。`hybrid` 融合文字與語意兩種排名（Reciprocal Rank Fusion）。沒有設定時，`semantic` 以 `mode_unavailable` 失敗，`hybrid` 回傳文字結果並說明原因。`coverage.layers.semantic` 回報 `ready`、`partial` 或 `unavailable`；部分結果的頁面沒有 `nextCursor`。模型使用 CPU，Ctrl-C 停止目前請求。每個 MCP/viewer 程序在使用後可同時保留一個文字模型和一個影像模型；一次 Linux ARM 診斷中，文字模型單獨約佔 2.5 GiB，兩者峰值記憶體總和約 3.5 GiB，不含核心與索引 worker。這些是量測值，不是記憶體上限。
-- **限制。** 嵌入圖層名稱、有效文字、實例的元件屬性值（無法精確解析的值會略過並計數）以及每個圖層所在頁面與容器的名稱。使用 `--workspace`/`--id` 搜尋時，讀取每個來源已儲存的模型層，不會嵌入設計文字；該層由 `figlens index embed` 建立（MCP 伺服器會在文字建置後排入佇列）。沒有該層的來源為 `pending`，頁面為部分結果。在此功能凍結的測試集上，模型未達到同義詞與用途查詢的品質門檻（top-1 錯誤率 0.25，門檻 0.20），請把結果當作線索。
+- **限制。** 嵌入圖層名稱、有效文字、實例的元件屬性值（無法精確解析的值會略過並計數）以及每個圖層所在頁面與容器的名稱。使用 `--workspace`/`--id` 搜尋時，讀取每個來源已儲存的模型層，不會嵌入設計文字；該層由 `figlens index embed` 建立（若索引為 `searchable`，MCP 伺服器會在文字建置後排入佇列）。沒有該層的來源為 `pending`，頁面為部分結果。在此功能凍結的測試集上，模型未達到同義詞與用途查詢的品質門檻（top-1 錯誤率 0.25，門檻 0.20），請把結果當作線索。
 - **MCP。** `models` 工具（`list`、`status`、`configure`、`remove`）以及 `search` 的 `mode`；`configure` 只執行 figlens 旁的 `figlens-embed`，模型目錄與檔案必須位於伺服器的 root 之內。取消呼叫會停止執行中的搜尋或設定。
 
 <a id="commands"></a>
@@ -259,10 +261,10 @@ Pi、OpenCode 和 OMP 透過各自的 opt-in 入口使用同一個索引，works
 | `nodes <file> <node> [--compact [--subtrees]]` | REST nodes 回應中單一節點的物件（`document`、`components`、`componentSets`、`styles`）：展開後的 instance 與 override、auto-layout、文字樣式、填色、效果、綁定的 variables、元件屬性、渲染邊界，以及非預設值時的 `strokeDashes`、`strokeCap`、`arcData`、`exportSettings`. 預設 REST 不變。`--compact` 共用重複樣式；加上 `--subtrees` 共用重複子樹並保留各節點 ID 與邊界。見[無損格式契約](../wiki/discovery.md#compact-nodes)。 Batch: `--frames` / `--ids` + `--compact [--subtrees]`. 透過 MCP 傳入 `out` 會把 JSON 寫入檔案，只回覆路徑、大小與行數，因為 agent host 只會顯示大型回覆的一部分。 |
 | `nodes <file> --frames <list>`, `--frames -` (stdin), `--ids <node>...` | 一次解碼讀取多個節點：清單中每個 id 一行 JSON（帶 `nodeId` 的 `nodes` 輸出，或 `{nodeId, error}`） |
 | `variables <file> [node]`<br>`variables <file.fig> --format dtcg --collection ID --mode ID --out FILE` | 預設的 REST 格式綁定變數／本機變數輸出維持不變。DTCG 2025.10 匯出須指定精確的 collection 與 mode ID，不可指定 node；僅支援顏色與無單位數值。請先建立輸出目錄；任何診斷都會使整次匯出失敗，輸出檔案維持不變。library collection 會從檔案中快取的副本匯出（`libraryCopy: true`）。指向其他 collection 的 alias 會匯出該 collection 的值並記錄在 `aliasOf`；該 collection 有多個 mode 時，用 `--alias-mode COLLECTION=MODE` 指定。 |
-| `bundle <file> <node> <out.zip> [--states] [--hash-source]` | 單一 frame 的設計 bundle；輸出 `{nodeId, path, warnings}` |
+| `bundle <file> <node> <out.zip> [--states] [--hash-source]` | 單一 frame 的設計 bundle；輸出 `{nodeId, path, warnings}`；每個 2x 合成圖與 1x 參考圖不超過 134,217,728 像素：超限的合成圖記為缺少的素材，超限的參考圖會使 bundle 失敗；繪製的來源影像超過 33,554,432 像素時，bundle 同樣會失敗（請選擇更小的節點或更窄的範圍） |
 | `bundle <file> --frames <list> --out-dir <dir> [--jobs N] [--states] [--hash-source]`, `--frames -` (stdin) | 一次解碼，平行產生多個 bundle |
 | `verify <bundle> [--fonts <dir>]` | 依 manifest 檢查 bundle（`.zip` 或解開後的目錄）：已驗證、缺少與被改動的檔案、缺少的素材，需在專案中確認的字型，以及 `findings`：每項缺少、不支援或未驗證的 handoff 輸入，附節點、證據與下一步；在本機或 `--fonts <dir>`（專案資料夾，同時產生 `@font-face`）找到字型檔的字型為 `local_file`，不代表瀏覽器能載入 |
-| `export <file> <node> <out> [--bounds layout] [--scale N] [--quality 1-100] [--max-kb N] [--max-size N] [--match-dir DIR] [--hide ID[,ID]]` | SVG、PNG、JPG、WebP 或 AVIF；不超過 4,194,304 像素的 PNG 自動進行無損最佳化，解碼後的 RGBA 不變，若未變小則保留原始編碼位元組，更大的 PNG 使用一般編碼；`--max-kb` 會降低有損品質直到符合大小（PNG 若仍超限則失敗，不會退回有損編碼）；`--bounds layout` 以 layout box 而非 render bounds 匯出；`--match-dir DIR`（僅 SVG，含子資料夾）列出繪製相同輪廓的 SVG（`matches`），以及最多 10 個附分數的相似形狀（`similar`）；`--hide ID[,ID]` 把 node 內的這些圖層當作隱藏、在相同範圍內繪製，與正常匯出比對即可看出 figlens 畫出的這個圖層改變了結果的哪些地方（沒有差異不代表未渲染的調整沒有影響） |
+| `export <file> <node> <out> [--bounds layout] [--scale N] [--quality 1-100] [--max-kb N] [--max-size N] [--match-dir DIR] [--hide ID[,ID]]` | SVG、PNG、JPG、WebP 或 AVIF（點陣輸出經過 `--scale`/`--max-size` 後不超過 134,217,728 像素，其中繪製的每個來源影像不超過 33,554,432 像素；SVG 沒有像素限制）；不超過 4,194,304 像素的 PNG 自動進行無損最佳化，解碼後的 RGBA 不變，若未變小則保留原始編碼位元組，更大的 PNG 使用一般編碼；`--max-kb` 會降低有損品質直到符合大小（PNG 若仍超限則失敗，不會退回有損編碼）；`--bounds layout` 以 layout box 而非 render bounds 匯出；`--match-dir DIR`（僅 SVG，含子資料夾）列出繪製相同輪廓的 SVG（`matches`），以及最多 10 個附分數的相似形狀（`similar`）；`--hide ID[,ID]` 把 node 內的這些圖層當作隱藏、在相同範圍內繪製，與正常匯出比對即可看出 figlens 畫出的這個圖層改變了結果的哪些地方（沒有差異不代表未渲染的調整沒有影響） |
 | `export <file> --frames <list> --out-dir <dir> [--format F] [--scale N] ...`, `--frames -` (stdin) | 一次解碼匯出多個節點（預設 `png`）：寫入 `<dir>/<nodeId>.<format>`，每個 id 一行 JSON（帶 `nodeId` 的 `export` 輸出，或 `{nodeId, error}`） |
 | `export <file> --batch <items.json>`, `--batch -` (stdin) | 一次解碼匯出多個節點，每項各有自己的選項：1-64 個 `{node, out, bounds?, scale?, quality?, maxKb?, maxSize?, hide?}` 的 JSON 陣列（MCP `export_batch`）。輸出一份 manifest `{count, failed, items}`：每項為 `export` 輸出或 `{error}`（其餘照常匯出）；項目格式錯誤或 `out` 重複會在寫入任何檔案前失敗 |
 | `preview <file> [node] [--out preview.html] [--port N] [--bind IP] [--idle-exit SECONDS]` | 絕不寫入設計的本機 viewer；按 Enable index 後可用語意/混合搜尋；`--out` 會寫出獨立的離線快照；結果與複製的 context 會標明頁面，live 時也標明已載入檔案的路徑、source 的 snapshot 與本機 revision（離線時未知，且絕不嵌入路徑）；context 也帶有參考 scope 的 coverage，未檢查時為 `complete: null`. Visual／Hybrid 可使用參考 PNG 或所選圖層，並以像素裁切。請明確啟用視覺索引；查詢圖片不會保存。 `--idle-exit SECONDS` 在沒有開著的頁面達到該秒數後停止。 |

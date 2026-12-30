@@ -433,7 +433,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "bundle",
-        "Write a design bundle zip for one node or exact instance sublayer: nodes, variables, assets, reference render, context.md. When the user requests related component states, pass states=true to include their explicit variants and evidence gaps.",
+        "Write a design bundle zip for one node or exact instance sublayer: nodes, variables, assets, reference render, context.md. Each 2x composite and the 1x reference is limited to 134,217,728 pixels: over it, a composite becomes a missing asset and the reference fails the bundle, as does a drawn source image over 33,554,432. When the user requests related component states, pass states=true to include their explicit variants and evidence gaps.",
         &[
             FILE,
             NODE,
@@ -514,7 +514,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "export",
-        "Export a node to SVG, PNG, JPG, WebP or AVIF. Create the output directory first. Returns metadata and, for raster formats, an inline image. PNG suits inline references: up to 4,194,304 pixels it is losslessly optimized with exact decoded RGBA, keeping original encoded bytes unless smaller; larger PNGs keep regular encoding. For website assets, follow the target project's existing image pipeline; otherwise start with WebP for bitmaps, sized for display dimensions and DPR using scale/maxSize and quality/maxKb. SVG embeds original images and can be large; keep it for vector artwork. When inlining or optimizing SVG, keep its root transform and unique ids (SVGO: prefixIds, not cleanupIds). The export covers what the node draws; bounds: layout exports the layout box, and warnings report when the two differ, any known skipped or approximated rendering in the subtree, as bundle warnings do, and images or components the file lacks. scale, quality and maxSize affect raster formats only; maxSize defaults to 1600. Check returned dimensions/bytes and isError; read content on failure.",
+        "Export a node to SVG, PNG, JPG, WebP or AVIF. Create the output directory first. Returns metadata and, for raster formats, an inline image. Raster output is limited to 134,217,728 pixels after scale/maxSize, and each source image it draws to 33,554,432; SVG has no pixel limit. PNG suits inline references: up to 4,194,304 pixels it is losslessly optimized with exact decoded RGBA, keeping original encoded bytes unless smaller; larger PNGs keep regular encoding. For website assets, follow the target project's existing image pipeline; otherwise start with WebP for bitmaps, sized for display dimensions and DPR using scale/maxSize and quality/maxKb. SVG embeds original images and can be large; keep it for vector artwork. When inlining or optimizing SVG, keep its root transform and unique ids (SVGO: prefixIds, not cleanupIds). The export covers what the node draws; bounds: layout exports the layout box, and warnings report when the two differ, any known skipped or approximated rendering in the subtree, as bundle warnings do, and images or components the file lacks. scale, quality and maxSize affect raster formats only; maxSize defaults to 1600. Check returned dimensions/bytes and isError; read content on failure.",
         &[
             FILE,
             NODE,
@@ -542,7 +542,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
                 "maxSize",
                 "integer",
                 false,
-                "longest side in pixels, default 1600; 0 keeps the scaled size",
+                "longest side in pixels, default 1600; 0 keeps the scaled size, up to 134,217,728 pixels",
             ),
             (
                 "matchDir",
@@ -654,7 +654,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
                 "scope",
                 "string",
                 false,
-                "stored node id to index (prepare), refresh, rebuild, track, untrack, embed or visual (required); 0:0 is the whole file",
+                "stored node id to index (prepare), refresh, rebuild, track, untrack, embed or visual (required); 0:0 is the whole file, but one search reads at most 100,000 layers, so give a larger file a page or frame",
             ),
             (
                 "requestId",
@@ -930,7 +930,7 @@ pub fn output_schema(tool: &str) -> Option<serde_json::Value> {
                 "state": {"type": "string", "description": "initialized, ready, absent or reset"},
                 "schemaVersion": {"type": "integer"},
                 "incarnation": {"type": "string", "description": "changes when the database is recreated; cached results of another incarnation are void"},
-                "sources": {"type": "array", "items": {"type": "object"}, "description": "visible sources: sourceId, path, present and indexed scopes with snapshotId, records, complete and current; a gs:// source adds remote {uri, generation its download was pinned to}, not proof the object is unchanged"},
+                "sources": {"type": "array", "items": {"type": "object"}, "description": "visible sources: sourceId, path, present and indexed scopes with snapshotId, records, complete, stop (why it is partial), searchable (false: too large for any search) and current; a gs:// source adds remote {uri, generation its download was pinned to}, not proof the object is unchanged"},
                 "job": {"type": "object", "description": "the build prepare started or joined: jobId, state, stage, progress"},
                 "jobs": {"type": "array", "items": {"type": "object"}, "description": "refresh, rebuild, track, embed and visual: one job per admitted source and scope, each with joined"},
                 "admission": {"type": "string", "description": "refresh and rebuild: complete, or partial when some jobs were not admitted"},
@@ -966,6 +966,7 @@ pub fn output_schema(tool: &str) -> Option<serde_json::Value> {
                 "progress": {"type": "object"},
                 "cancel": {"type": "string", "description": "cancel only: accepted, pending, too_late or not_active"},
                 "error": {"type": ["object", "null"]},
+                "index": {"type": "object", "description": "succeeded: the scope's published index: records, complete, stop (why it is partial, or null), searchable (false: too large for any search; index a node inside the scope, as nextSteps says)"},
                 "evictedScopes": {"type": "array", "description": "a publish that retired the source's least recently published scope (past 8) names it"},
                 "nextSteps": {"type": "array", "items": {"type": "object"}},
             }),

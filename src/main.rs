@@ -166,6 +166,10 @@ usage:
   figlens bundle <file.fig> <node> <out.zip> [--states] [--hash-source]
                                              write a design bundle for a frame: nodes, variables,
                                              image/SVG assets, reference render and context.md, in one zip;
+                                             each 2x composite and the 1x reference is limited to
+                                             134,217,728 pixels: over it, a composite becomes a
+                                             missing asset and the reference fails the bundle, as
+                                             does a drawn source image over 33,554,432;
                                              prints {nodeId,path,warnings}
   figlens bundle ... --file-key KEY --name N   set the manifest's file key and frame name;
                                              --states adds related variants and evidence gaps to the bundle;
@@ -182,6 +186,9 @@ usage:
           [--max-kb N] [--max-size N] [--match-dir DIR] [--hide ID[,ID...]]
                                             render a node to out.png|jpg|webp|avif|svg (default 1x,
                                              quality 80); SVG keeps vectors, scale/quality do not apply;
+                                             raster output is limited to 134,217,728 pixels after
+                                             --scale/--max-size, each source image it draws to
+                                             33,554,432; SVG has no pixel limit;
                                              PNGs up to 4,194,304 pixels are losslessly optimized;
                                              keeps original encoding unless smaller; larger PNGs unchanged;
                                              --max-kb lowers lossy quality until it fits;
@@ -280,9 +287,11 @@ usage:
                                              create or reuse a local workspace and register the file;
                                              source-scoped, or the --workspace project directory's; with
                                              --scope, build and publish that node's search index (0:0 for the
-                                             whole file), progress on stderr; prints workspaceId, sourceId,
-                                             incarnation, job, paths and roots. --replace-unavailable with a new
-                                             --storage recreates an unusable workspace there, old files kept
+                                             whole file; a search reads at most 100,000 layers, so give a
+                                             larger file a page or frame), progress on stderr; prints
+                                             workspaceId, sourceId, incarnation, job, paths and roots.
+                                             --replace-unavailable with a new --storage recreates an
+                                             unusable workspace there, old files kept
   figlens index refresh <select> [--source ID] [--scope NODE] [--request-id ID]
                                              rebuild the published scopes whose .fig changed
   figlens index rebuild <select> [--source ID] [--scope NODE] [--request-id ID]
@@ -1516,6 +1525,7 @@ fn finish_jobs(
     if !outcome.run.is_empty() || report["job"].is_object() || report["jobs"].is_array() {
         let now = figlens::workspace::status(storage, &Select::Id(ws))?;
         report["sources"] = now["sources"].clone();
+        report["nextSteps"] = now["nextSteps"].clone();
     }
     Ok(report)
 }
