@@ -159,7 +159,7 @@ When referring to a specific frame or node in an answer or design document, link
 - **Text**: `characters` and `style` (family, weight, size, `lineHeightPx`, letter spacing). Mixed styles inside one text are in `characterStyleOverrides` (one style id per character) and `styleOverrideTable` (id → the fields that differ), e.g. one bold word in a sentence.
 - **Styles**: a node's `styles` maps a kind (`text`, `fill`, `stroke`, `effect`, `grid`) to a style id, which the response-level `styles` resolves to `{name, styleType, remote, description}`, plus `key` for library styles. Across two saves, match library styles by `key`, since their ids change on re-import, and local styles by name, since their keys are not in the `.fig`.
 - **Instances**: ids starting with `I` (`I<instance>;<path>`) are layers inside a component instance, already expanded with its overrides; `componentProperties` holds the variant values.
-- **Variables**: `boundVariables` maps a field to `VariableID:…` aliases; look the id up in `design/variables.json` for its name, collection and per-mode values, so the build can use a token (`BG/100`) instead of a hex value:
+- **Variables**: `boundVariables` maps a field to `VariableID:…` aliases (an effect has its own, naming which of its `color`, `radius`, `spread`, `offsetX` and `offsetY` each one sets); look the id up in `design/variables.json` for its name, collection and per-mode values, so the build can use a token (`BG/100`) instead of a hex value:
 
   ```sh
   jq -r '.variables[] | "\(.id)\t\(.name)\t\(.resolvedType)"' design/variables.json

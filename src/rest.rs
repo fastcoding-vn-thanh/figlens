@@ -833,13 +833,13 @@ fn bind_paints(vars: &Vars, paints: Option<&mut Json>, modes: &Modes) -> bool {
     unread
 }
 
-/// An effect's variable bindings, each with the place of the value it sets.
-const EFFECT_VARS: [(&str, &[&str]); 5] = [
-    ("colorVar", &["color"]),
-    ("radiusVar", &["radius"]),
-    ("spreadVar", &["spread"]),
-    ("xVar", &["offset", "x"]),
-    ("yVar", &["offset", "y"]),
+/// An effect's variable bindings, each with its REST name and the place of the value it sets.
+pub(crate) const EFFECT_VARS: [(&str, &str, &[&str]); 5] = [
+    ("colorVar", "color", &["color"]),
+    ("radiusVar", "radius", &["radius"]),
+    ("spreadVar", "spread", &["spread"]),
+    ("xVar", "offsetX", &["offset", "x"]),
+    ("yVar", "offsetY", &["offset", "y"]),
 ];
 
 struct Builder<'t, 'a> {
@@ -1148,7 +1148,7 @@ impl Builder<'_, '_> {
             if e.get("offset").is_some_and(|o| !o.is_object()) {
                 e["offset"] = Json::Null;
             }
-            for (var, path) in EFFECT_VARS {
+            for (var, _, path) in EFFECT_VARS {
                 let fits = |v: &Json| match var {
                     "colorVar" => v.is_object(),
                     _ => v.is_number(),
@@ -2233,16 +2233,27 @@ pub(crate) fn alias(binding: &Json) -> Option<Json> {
     Some(json!({ "type": "VARIABLE_ALIAS", "id": id }))
 }
 
-/// Aliases bound anywhere in a paint list (solid colors and gradient stops), each once.
+/// The aliases bound on an effect (or a paint's color), each with its REST name. A blur has only a
+/// radius to bind: one that was a shadow can keep the bindings of its other values.
+fn effect_vars(e: &Json) -> impl Iterator<Item = (&'static str, Json)> + '_ {
+    let blur = e["type"].as_str().is_some_and(|t| t.ends_with("_BLUR"));
+    EFFECT_VARS
+        .iter()
+        .filter(move |(_, name, _)| !blur || *name == "radius")
+        .filter_map(|(var, name, _)| Some((*name, alias(&e[*var])?)))
+}
+
+/// Aliases bound anywhere in a paint or effect list (colors, gradient stops, an effect's lengths),
+/// each once.
 fn paint_aliases(list: Option<&Json>) -> Vec<Json> {
     let mut out: Vec<Json> = Vec::new();
     // A set keeps thousands of distinct aliases linear; `out` keeps first-seen order.
     let mut seen = std::collections::HashSet::new();
     for p in list.and_then(Json::as_array).into_iter().flatten() {
         let stops = p["stopsVar"].as_array().into_iter().flatten();
-        for a in std::iter::once(&p["colorVar"])
-            .chain(stops.map(|s| &s["colorVar"]))
-            .filter_map(alias)
+        for a in effect_vars(p)
+            .map(|(_, a)| a)
+            .chain(stops.filter_map(|s| alias(&s["colorVar"])))
         {
             if seen.insert(a.to_string()) {
                 out.push(a);
@@ -2358,7 +2369,21 @@ fn effect(e: &Json) -> Json {
     };
     let mut out =
         json!({ "type": kind, "visible": e["visible"] != json!(false), "radius": e["radius"] });
+    let bound: Obj = effect_vars(e).map(|(n, a)| (n.to_owned(), a)).collect();
+    if !bound.is_empty() {
+        out["boundVariables"] = Json::Object(bound);
+    }
     if kind.ends_with("_BLUR") {
+        if e["blurOpType"].is_string() {
+            out["blurType"] = e["blurOpType"].clone();
+        }
+        if e["blurOpType"] == "PROGRESSIVE" {
+            for f in ["startRadius", "startOffset", "endOffset"] {
+                if !e[f].is_null() {
+                    out[f] = e[f].clone();
+                }
+            }
+        }
         return out;
     }
     for f in ["color", "blendMode", "offset"] {
@@ -2369,9 +2394,6 @@ fn effect(e: &Json) -> Json {
     }
     if kind == "DROP_SHADOW" {
         out["showShadowBehindNode"] = json!(e["showShadowBehindNode"] == json!(true));
-    }
-    if let Some(a) = alias(&e["colorVar"]) {
-        out["boundVariables"] = json!({ "color": a });
     }
     out
 }
@@ -4865,6 +4887,56 @@ mod tests {
             ),
             (&json!("LAYER_BLUR"), None, None)
         );
+    }
+
+    #[test]
+    fn each_bound_value_of_an_effect_is_listed_on_it_and_on_the_node() {
+        let var = |l: u32| json!({ "dataType": "ALIAS", "value": { "alias": { "guid": { "sessionID": 1, "localID": l } } } });
+        let a = |l: u32| json!({ "type": "VARIABLE_ALIAS", "id": format!("VariableID:1:{l}") });
+        let shadow = json!({ "type": "DROP_SHADOW", "colorVar": var(1), "radiusVar": var(2),
+            "spreadVar": var(3), "xVar": var(4), "yVar": var(5) });
+        // An unbound value has no alias. A second effect repeats a variable. A blur that was a
+        // shadow can keep the bindings of its color and offset, which a blur does not have.
+        let blur = json!({ "type": "FOREGROUND_BLUR", "blurOpType": "NORMAL", "radiusVar": var(2),
+            "colorVar": var(6), "xVar": var(7),
+            "spreadVar": { "dataType": "FLOAT", "value": { "floatValue": 1.0 } } });
+        assert_eq!(
+            effect(&shadow)["boundVariables"],
+            json!({ "color": a(1), "radius": a(2), "spread": a(3), "offsetX": a(4), "offsetY": a(5) })
+        );
+        let out = effect(&blur);
+        assert_eq!(out["boundVariables"], json!({ "radius": a(2) }));
+        assert_eq!(out["blurType"], "NORMAL");
+        assert!(
+            effect(&json!({ "type": "BACKGROUND_BLUR" }))
+                .get("blurType")
+                .is_none()
+        );
+        let k = obj(json!({ "effects": [shadow, blur] }));
+        assert_eq!(
+            bound_variables(&k)["effects"],
+            json!([a(1), a(2), a(3), a(4), a(5)])
+        );
+    }
+
+    #[test]
+    fn a_progressive_blur_has_its_start_and_end() {
+        let blur = |op: &str| {
+            effect(
+                &json!({ "type": "BACKGROUND_BLUR", "blurOpType": op, "radius": 24.0,
+                "startRadius": 0.0, "startOffset": { "x": 0.5, "y": 0.25 },
+                "endOffset": { "x": 0.5, "y": 1.0 } }),
+            )
+        };
+        assert_eq!(
+            blur("PROGRESSIVE"),
+            json!({ "type": "BACKGROUND_BLUR", "visible": true, "radius": 24.0,
+                "blurType": "PROGRESSIVE", "startRadius": 0.0,
+                "startOffset": { "x": 0.5, "y": 0.25 }, "endOffset": { "x": 0.5, "y": 1.0 } })
+        );
+        assert!(blur("NORMAL").get("startRadius").is_none());
+        let bare = effect(&json!({ "type": "BACKGROUND_BLUR", "blurOpType": "PROGRESSIVE" }));
+        assert!(bare.get("startOffset").is_none());
     }
 
     #[test]
