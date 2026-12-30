@@ -224,8 +224,16 @@ impl Budget<'_> {
     }
 }
 
-/// Library style key → the ids of its copies in this file, lowest first.
-pub(crate) type Styles = HashMap<String, Vec<String>>;
+/// Library style key → its copies in this file.
+pub(crate) type Styles = HashMap<String, StyleCopies>;
+
+/// Indexed by version, as a file can hold many copies and name them from many nodes.
+pub(crate) struct StyleCopies {
+    /// The lowest id of all.
+    first: String,
+    /// Version → the lowest id with it.
+    versions: HashMap<String, String>,
+}
 
 fn library_styles(tree: &Tree) -> Styles {
     library_styles_within(tree, &mut |_| true).unwrap_or_default()
@@ -236,23 +244,31 @@ pub(crate) fn library_styles_within(
     tree: &Tree,
     charge: &mut impl FnMut(usize) -> bool,
 ) -> Option<Styles> {
-    let mut styles = Styles::new();
+    let mut styles: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (id, node) in tree.nodes.file_wide() {
         if let (Some(_), Some(key)) = (node.get("styleType"), node.get("key")) {
-            if !charge(96 + key.as_string().len() + id.len()) {
+            let version = node.get("version").map_or("", |v| v.as_string());
+            if !charge(256 + key.as_string().len() + version.len() + 2 * id.len()) {
                 return None;
             }
             styles
                 .entry(key.as_string().to_owned())
                 .or_default()
-                .push(id.clone());
+                .push((id.clone(), version.to_owned()));
         }
     }
     // The map has no order; without one, equal copies would resolve differently on each run.
-    for copies in styles.values_mut() {
-        copies.sort_by_key(|id| variable_order(id));
-    }
-    Some(styles)
+    let index = |mut copies: Vec<(String, String)>| {
+        copies.sort_by_cached_key(|(id, _)| variable_order(id));
+        let first = copies[0].0.clone();
+        let mut versions = HashMap::new();
+        for (id, version) in copies {
+            versions.entry(version).or_insert(id);
+        }
+        StyleCopies { first, versions }
+    };
+    let styles = styles.into_iter().map(|(key, c)| (key, index(c)));
+    Some(styles.collect())
 }
 
 /// The style node in this file that a `styleIdFor*` value names: a local style, or the copy of
@@ -261,11 +277,12 @@ pub(crate) fn style_id(tree: &Tree, styles: &Styles, r: &Json) -> Option<String>
     let Some(key) = r["assetRef"]["key"].as_str() else {
         return guid(&r["guid"]).filter(|id| tree.nodes.contains_key(id));
     };
-    let ids = styles.get(key)?;
-    let version = r["assetRef"]["version"].as_str();
-    ids.iter()
-        .find(|id| tree.nodes[*id].get("version").map(|v| v.as_string()) == version)
-        .or(ids.first())
+    let copies = styles.get(key)?;
+    let version = r["assetRef"]["version"].as_str().unwrap_or("");
+    copies
+        .versions
+        .get(version)
+        .or(Some(&copies.first))
         .cloned()
 }
 
@@ -768,41 +785,40 @@ impl Builder<'_, '_> {
     fn style_paints(&self, refs: &Obj, kind: &str, modes: &Modes, stored: &Json) -> Option<Json> {
         let id = refs.get(kind)?.as_str()?;
         let mut paints = to_json(self.tree.nodes[id].get("fillPaints")?);
+        bind_paints(&self.vars, Some(&mut paints), modes);
+        let kept = |new: &Json, old: &Json| {
+            let mut unread = false;
+            resolve(&self.vars, &new["colorVar"], modes, 0, &mut unread).is_none()
+                && unread
+                && self.same_variable(&new["colorVar"], &old["colorVar"])
+        };
         for (i, p) in paints.as_array_mut()?.iter_mut().enumerate() {
-            let mut one = json!([p.take()]);
-            let unread = bind_paints(&self.vars, Some(&mut one), modes);
-            *p = one[0].take();
             let old = &stored[i];
-            if unread && self.same_variables(p, old) {
-                for f in ["color", "opacity", "stops"] {
-                    if let Some(v) = old.get(f) {
-                        p[f] = v.clone();
-                    }
+            if kept(p, old) {
+                p["color"] = old["color"].clone();
+                // The variable's alpha; a paint without one is opaque.
+                p["opacity"] = json!(old["opacity"].as_f64().unwrap_or(1.0));
+            }
+            for k in 0..p["stopsVar"].as_array().map_or(0, Vec::len) {
+                if kept(&p["stopsVar"][k], &old["stopsVar"][k])
+                    && let Some(color) = old["stops"][k].get("color")
+                    && let Some(stop) = p["stops"].get_mut(k)
+                {
+                    stop["color"] = color.clone();
                 }
             }
         }
         Some(paints)
     }
 
-    /// Whether two paints bind the same variables in the same places, however they name them.
-    fn same_variables(&self, a: &Json, b: &Json) -> bool {
-        let bound = |p: &Json| {
-            let stops = p["stopsVar"].as_array().into_iter().flatten();
-            std::iter::once(p)
-                .chain(stops)
-                .map(|p| {
-                    let ids = copies(&self.vars, &p["colorVar"]["value"]["alias"]);
-                    ids.iter()
-                        .filter_map(|v| guid(&v["guid"]))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
+    /// Whether two bindings name one variable, by its guid or by its library key.
+    fn same_variable(&self, a: &Json, b: &Json) -> bool {
+        let ids = |binding: &Json| {
+            let copies = copies(&self.vars, &binding["value"]["alias"]);
+            let ids = copies.iter().filter_map(|v| guid(&v["guid"]));
+            ids.collect::<HashSet<_>>()
         };
-        let (a, b) = (bound(a), bound(b));
-        let shared = |(a, b): (&Vec<String>, &Vec<String>)| {
-            a.is_empty() && b.is_empty() || a.iter().any(|id| b.contains(id))
-        };
-        a.len() == b.len() && a.iter().zip(&b).all(shared)
+        !ids(a).is_disjoint(&ids(b))
     }
 
     /// `characterStyleOverrides`, `styleOverrideTable`, `lineTypes` and `lineIndentations`.
@@ -3178,6 +3194,7 @@ mod tests {
             let fills = doc["document"]["children"][0]["children"][0]["fills"].clone();
             let items = &doc["_figlens"]["handoffDiagnostics"]["items"];
             assert!(fills[0]["boundVariables"].is_object());
+            assert!(fills[0]["opacity"].is_null(), "opaque");
             (
                 fills[0]["color"]["r"].as_f64().unwrap(),
                 fills[1]["imageRef"].as_str().map(str::to_owned),
@@ -3204,6 +3221,9 @@ mod tests {
             style.push(image("new"));
         };
         assert_eq!(run(30, 31, &images), (0.75, Some("new".into()), 2));
+        // The stored color comes with its own opacity, here the default.
+        let faint = |n: &mut Vec<Json>| n[10]["fillPaints"][0]["opacity"] = json!(0.5);
+        assert_eq!(run(30, 31, &faint), (0.75, None, 2));
         // The style names the layer's variable by its library key.
         let keyed = |n: &mut Vec<Json>| {
             n[3]["key"] = json!("accent");
@@ -3212,6 +3232,36 @@ mod tests {
                 json!({ "assetRef": { "key": "accent", "version": "1:0" } });
         };
         assert_eq!(run(30, 31, &keyed), (0.75, None, 2));
+
+        // Each gradient stop on its own: the first binds the same variable, the second does not.
+        let id = |l: u64| json!({ "sessionID": 1, "localID": l });
+        let mut nodes = extended_collections(30, 31);
+        let stops = |nodes: &Vec<Json>, c: f64, second_bound: bool| {
+            let mut stop = nodes[7]["fillPaints"][0].clone();
+            stop["color"]["r"] = json!(c);
+            stop["position"] = json!(0.5);
+            let mut second = stop.clone();
+            if !second_bound {
+                second.as_object_mut().unwrap().remove("colorVar");
+            }
+            let stops = [stop, second];
+            json!([{ "type": "GRADIENT_LINEAR", "stops": stops, "stopsVar": stops }])
+        };
+        let mut style = nodes[7].clone();
+        style["guid"] = id(80);
+        style["parentIndex"]["guid"] = id(1);
+        style["styleType"] = json!("FILL");
+        style["fillPaints"] = stops(&nodes, 0.125, true);
+        let stored = stops(&nodes, 0.75, false);
+        nodes.push(style);
+        let layer = &mut nodes[9]["symbolData"]["symbolOverrides"][0];
+        layer["styleIdForFill"] = json!({ "guid": id(80) });
+        layer["fillPaints"] = stored;
+        let message = kiwi(&json!({ "nodeChanges": nodes }), "");
+        let doc = nodes_of(&Tree::new(&message));
+        let stops = &doc["document"]["children"][0]["children"][0]["fills"][0]["gradientStops"];
+        let reds = [0, 1].map(|i| stops[i]["color"]["r"].as_f64().unwrap());
+        assert_eq!(reds, [0.75, 0.125]);
     }
 
     #[test]
