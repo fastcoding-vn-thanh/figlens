@@ -718,7 +718,7 @@ impl Builder<'_, '_> {
     fn apply_paint_styles(&self, k: &mut Obj, modes: &Modes) {
         let refs = self.style_refs(k);
         for (style, field) in [("fill", "fillPaints"), ("stroke", "strokePaints")] {
-            if let Some(v) = self.style_paints(&refs, style, modes) {
+            if let Some(v) = self.style_paints(&refs, style, modes, at(k, field)) {
                 k.insert(field.into(), v);
             }
         }
@@ -755,19 +755,29 @@ impl Builder<'_, '_> {
                 .filter_map(Json::as_object_mut)
             {
                 let refs = self.style_refs(e);
-                if let Some(v) = self.style_paints(&refs, "fill", modes) {
+                if let Some(v) = self.style_paints(&refs, "fill", modes, at(e, "fillPaints")) {
                     e.insert("fillPaints".into(), v);
                 }
             }
         }
     }
 
-    /// The paints of the `kind` style in `refs` (`style_refs`), resolved in `modes`.
-    fn style_paints(&self, refs: &Obj, kind: &str, modes: &Modes) -> Option<Json> {
+    /// The paints of the `kind` style in `refs` (`style_refs`), resolved in `modes`. `None` keeps
+    /// the `stored` ones: without that style, or when an extended collection decides a color and
+    /// they bind the same variables, as only they can have its value.
+    fn style_paints(&self, refs: &Obj, kind: &str, modes: &Modes, stored: &Json) -> Option<Json> {
         let id = refs.get(kind)?.as_str()?;
         let mut paints = to_json(self.tree.nodes[id].get("fillPaints")?);
-        bind_paints(&self.vars, Some(&mut paints), modes);
-        Some(paints)
+        let unread = bind_paints(&self.vars, Some(&mut paints), modes);
+        let bindings = |paints: &Json| {
+            let paints = paints.as_array().into_iter().flatten();
+            let stops = |p: &Json| p["stopsVar"].as_array().cloned().unwrap_or_default();
+            paints
+                .flat_map(|p| std::iter::once(p.clone()).chain(stops(p)))
+                .map(|p| p["colorVar"]["value"]["alias"].clone())
+                .collect::<Vec<_>>()
+        };
+        (!unread || bindings(stored) != bindings(&paints)).then_some(paints)
     }
 
     /// `characterStyleOverrides`, `styleOverrideTable`, `lineTypes` and `lineIndentations`.
@@ -896,6 +906,7 @@ impl Builder<'_, '_> {
         };
         let mut kiwi = kiwi;
         let modes = with_modes(&self.vars, at(&kiwi, "variableModeBySetMap"), modes);
+        self.apply_paint_styles(&mut kiwi, &modes);
         // A direct node's cached colors are already resolved in its own context; inside an
         // instance they are the main component's, so they are resolved again here.
         let mut kept_color = false;
@@ -904,7 +915,6 @@ impl Builder<'_, '_> {
                 kept_color |= bind_paints(&self.vars, kiwi.get_mut(f), &modes);
             }
         }
-        self.apply_paint_styles(&mut kiwi, &modes);
         let mut out = fields(&kiwi, &kind, parent);
         // Read from the stored node: a component's marks do not reach its instances or the
         // layers inside them.
@@ -3122,6 +3132,43 @@ mod tests {
         assert_eq!(run(30, 31), (0.75, noted.clone()));
         assert_eq!(run(50, 51), (0.75, noted), "through another extension");
         assert_eq!(run(10, 12), (0.25, vec![]), "the collection's own mode");
+    }
+
+    #[test]
+    fn a_style_color_an_extended_collection_decides_keeps_the_stored_one() {
+        let run = |set, mode, stored: Option<Json>| {
+            let id = |l: u64| json!({ "sessionID": 1, "localID": l });
+            let mut nodes = extended_collections(set, mode);
+            let mut style = nodes[7].clone();
+            style["guid"] = id(80);
+            style["parentIndex"]["guid"] = id(1);
+            style["styleType"] = json!("FILL");
+            nodes.push(style);
+            let layer = &mut nodes[9]["symbolData"]["symbolOverrides"][0];
+            layer["styleIdForFill"] = json!({ "guid": id(80) });
+            if let Some(paints) = stored {
+                layer["fillPaints"] = paints;
+            }
+            let message = kiwi(&json!({ "nodeChanges": nodes }), "");
+            let doc = nodes_of(&Tree::new(&message));
+            let fill = &doc["document"]["children"][0]["children"][0]["fills"][0];
+            let items = &doc["_figlens"]["handoffDiagnostics"]["items"];
+            (
+                fill["color"]["r"].as_f64().unwrap(),
+                fill["boundVariables"].is_object(),
+                items.as_array().map_or(0, Vec::len),
+            )
+        };
+        assert_eq!(run(30, 31, None), (0.75, true, 2));
+        assert_eq!(
+            run(10, 12, None),
+            (0.25, true, 0),
+            "the collection's own mode"
+        );
+        // A stored paint without the style's variable is an old one.
+        let plain =
+            json!([{ "type": "SOLID", "color": { "r": 0.75, "g": 0.0, "b": 0.0, "a": 1.0 } }]);
+        assert_eq!(run(30, 31, Some(plain)), (0.125, true, 2));
     }
 
     #[test]
