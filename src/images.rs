@@ -6,14 +6,16 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::Tree;
+
 const LIMIT: usize = 200;
 
 /// `document` is an expanded render node, including its local `_r.size`.
-pub fn inspect(fig: &Path, document: &Value) -> Result<Value, Box<dyn Error>> {
+pub fn inspect(tree: &Tree, fig: &Path, document: &Value) -> Result<Value, Box<dyn Error>> {
     let mut items = Vec::new();
     let mut truncated = false;
     collect(document, &mut items, &mut truncated);
-    let originals = crate::render::images(fig, &json!(items))?;
+    let originals = crate::render::images(tree, fig, &json!(items))?;
     for item in &mut items {
         let bytes = originals.get(item["imageRef"].as_str().unwrap());
         item["source"] = match bytes {
@@ -147,6 +149,9 @@ fn collect_paints(
         if let Some(rotation) = raw_paints[index]["rotation"].as_f64().filter(|r| *r != 0.0) {
             item["imageRotation"] = rotation.into();
         }
+        if raw_paints[index]["image"][crate::legacy::REDUCED] == true {
+            item["reducedCopy"] = true.into();
+        }
         for (key, value) in [
             ("nodeVisible", &node["visible"]),
             ("paintVisible", &fill["visible"]),
@@ -241,6 +246,12 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// The images of a zip are entries of the file, not blobs of its tree.
+    fn tree() -> Tree<'static> {
+        static EMPTY: kiwi_schema::Value = kiwi_schema::Value::Bool(false);
+        Tree::new(&EMPTY)
+    }
+
     #[test]
     fn shared_source_keeps_each_usage_crop_and_reports_missing_or_unrecognized_bytes() {
         let dir = crate::test_support::TestDir::new();
@@ -258,7 +269,7 @@ mod tests {
         zip.finish().unwrap();
         let node = |id, image, a, d| json!({"id":id,"_r":{"size":{"x":40,"y":40}},"fills":[{"imageRef":image,"scaleMode":"STRETCH","imageTransform":[[a,0,0],[0,d,0]]}]});
         let rotated = json!({"id":"5","_r":{"size":{"x":100,"y":100},"fillPaints":[{"rotation":90}]},"fills":[{"imageRef":"shared","scaleMode":"FILL"}]});
-        let result = inspect(&file, &json!({"children":[node("I1;1","shared",0.25,0.5),node("I1;2","shared",0.5,0.25),node("3","missing",1.0,1.0),node("4","bad",1.0,1.0),rotated]})).unwrap();
+        let result = inspect(&tree(), &file, &json!({"children":[node("I1;1","shared",0.25,0.5),node("I1;2","shared",0.5,0.25),node("3","missing",1.0,1.0),node("4","bad",1.0,1.0),rotated]})).unwrap();
         let items = &result["items"];
         assert_eq!(
             items[0]["source"],
@@ -305,10 +316,10 @@ mod tests {
         });
         let mut text_only = document.clone();
         text_only["strokes"] = json!([]);
-        let evidence = inspect(&file, &text_only).unwrap();
+        let evidence = inspect(&tree(), &file, &text_only).unwrap();
         assert_eq!(evidence["items"].as_array().unwrap().len(), 2);
         assert_eq!(evidence["truncated"], false);
-        let result = inspect(&file, &document).unwrap();
+        let result = inspect(&tree(), &file, &document).unwrap();
         let items = result["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["paint"], "strokes");
@@ -366,7 +377,7 @@ mod tests {
             {"id":"ordinary","_r":{"size":{"x":100,"y":100}},"fills":[{"type":"IMAGE","imageRef":"shared","scaleMode":"FIT"}]},
             vector
         ]});
-        let result = inspect(&file, &document).unwrap();
+        let result = inspect(&tree(), &file, &document).unwrap();
         let items = result["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["nodeId"], "ordinary");
@@ -444,7 +455,7 @@ mod tests {
     #[test]
     fn no_images_needs_no_archive_and_usage_limit_is_explicit() {
         assert_eq!(
-            inspect(Path::new("absent.fig"), &json!({"id":"vector"})).unwrap()["items"],
+            inspect(&tree(), Path::new("absent.fig"), &json!({"id":"vector"})).unwrap()["items"],
             json!([])
         );
         let children: Vec<_> = (0..=LIMIT)
