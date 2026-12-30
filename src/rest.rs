@@ -762,22 +762,47 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// The paints of the `kind` style in `refs` (`style_refs`), resolved in `modes`. `None` keeps
-    /// the `stored` ones: without that style, or when an extended collection decides a color and
-    /// they bind the same variables, as only they can have its value.
+    /// The paints of the `kind` style in `refs` (`style_refs`), resolved in `modes`; `None` without
+    /// that style. A color that an extended collection decides comes from the `stored` paint at the
+    /// same place if it binds the same variables, as only that one can have its value.
     fn style_paints(&self, refs: &Obj, kind: &str, modes: &Modes, stored: &Json) -> Option<Json> {
         let id = refs.get(kind)?.as_str()?;
         let mut paints = to_json(self.tree.nodes[id].get("fillPaints")?);
-        let unread = bind_paints(&self.vars, Some(&mut paints), modes);
-        let bindings = |paints: &Json| {
-            let paints = paints.as_array().into_iter().flatten();
-            let stops = |p: &Json| p["stopsVar"].as_array().cloned().unwrap_or_default();
-            paints
-                .flat_map(|p| std::iter::once(p.clone()).chain(stops(p)))
-                .map(|p| p["colorVar"]["value"]["alias"].clone())
+        for (i, p) in paints.as_array_mut()?.iter_mut().enumerate() {
+            let mut one = json!([p.take()]);
+            let unread = bind_paints(&self.vars, Some(&mut one), modes);
+            *p = one[0].take();
+            let old = &stored[i];
+            if unread && self.same_variables(p, old) {
+                for f in ["color", "opacity", "stops"] {
+                    if let Some(v) = old.get(f) {
+                        p[f] = v.clone();
+                    }
+                }
+            }
+        }
+        Some(paints)
+    }
+
+    /// Whether two paints bind the same variables in the same places, however they name them.
+    fn same_variables(&self, a: &Json, b: &Json) -> bool {
+        let bound = |p: &Json| {
+            let stops = p["stopsVar"].as_array().into_iter().flatten();
+            std::iter::once(p)
+                .chain(stops)
+                .map(|p| {
+                    let ids = copies(&self.vars, &p["colorVar"]["value"]["alias"]);
+                    ids.iter()
+                        .filter_map(|v| guid(&v["guid"]))
+                        .collect::<Vec<_>>()
+                })
                 .collect::<Vec<_>>()
         };
-        (!unread || bindings(stored) != bindings(&paints)).then_some(paints)
+        let (a, b) = (bound(a), bound(b));
+        let shared = |(a, b): (&Vec<String>, &Vec<String>)| {
+            a.is_empty() && b.is_empty() || a.iter().any(|id| b.contains(id))
+        };
+        a.len() == b.len() && a.iter().zip(&b).all(shared)
     }
 
     /// `characterStyleOverrides`, `styleOverrideTable`, `lineTypes` and `lineIndentations`.
@@ -3136,7 +3161,8 @@ mod tests {
 
     #[test]
     fn a_style_color_an_extended_collection_decides_keeps_the_stored_one() {
-        let run = |set, mode, stored: Option<Json>| {
+        // `change` edits the nodes, the override's fields and the style.
+        let run = |set, mode, change: &dyn Fn(&mut Vec<Json>)| {
             let id = |l: u64| json!({ "sessionID": 1, "localID": l });
             let mut nodes = extended_collections(set, mode);
             let mut style = nodes[7].clone();
@@ -3144,31 +3170,48 @@ mod tests {
             style["parentIndex"]["guid"] = id(1);
             style["styleType"] = json!("FILL");
             nodes.push(style);
-            let layer = &mut nodes[9]["symbolData"]["symbolOverrides"][0];
-            layer["styleIdForFill"] = json!({ "guid": id(80) });
-            if let Some(paints) = stored {
-                layer["fillPaints"] = paints;
-            }
+            nodes[9]["symbolData"]["symbolOverrides"][0]["styleIdForFill"] =
+                json!({ "guid": id(80) });
+            change(&mut nodes);
             let message = kiwi(&json!({ "nodeChanges": nodes }), "");
             let doc = nodes_of(&Tree::new(&message));
-            let fill = &doc["document"]["children"][0]["children"][0]["fills"][0];
+            let fills = doc["document"]["children"][0]["children"][0]["fills"].clone();
             let items = &doc["_figlens"]["handoffDiagnostics"]["items"];
+            assert!(fills[0]["boundVariables"].is_object());
             (
-                fill["color"]["r"].as_f64().unwrap(),
-                fill["boundVariables"].is_object(),
+                fills[0]["color"]["r"].as_f64().unwrap(),
+                fills[1]["imageRef"].as_str().map(str::to_owned),
                 items.as_array().map_or(0, Vec::len),
             )
         };
-        assert_eq!(run(30, 31, None), (0.75, true, 2));
-        assert_eq!(
-            run(10, 12, None),
-            (0.25, true, 0),
-            "the collection's own mode"
-        );
+        let layer = |n: &mut Vec<Json>, f: &dyn Fn(&mut Json)| {
+            f(&mut n[9]["symbolData"]["symbolOverrides"][0]["fillPaints"]);
+        };
+        assert_eq!(run(30, 31, &|_| {}), (0.75, None, 2));
+        assert_eq!(run(10, 12, &|_| {}), (0.25, None, 0), "its own mode");
         // A stored paint without the style's variable is an old one.
-        let plain =
-            json!([{ "type": "SOLID", "color": { "r": 0.75, "g": 0.0, "b": 0.0, "a": 1.0 } }]);
-        assert_eq!(run(30, 31, Some(plain)), (0.125, true, 2));
+        let unbound = |n: &mut Vec<Json>| {
+            layer(n, &|p| {
+                p[0].as_object_mut().unwrap().remove("colorVar");
+            });
+        };
+        assert_eq!(run(30, 31, &unbound), (0.125, None, 2));
+        // Only the color is kept: the other paints are the style's.
+        let image = |hash: &str| json!({ "type": "IMAGE", "image": { "hash": hash } });
+        let images = |n: &mut Vec<Json>| {
+            layer(n, &|p| p.as_array_mut().unwrap().push(image("old")));
+            let style = n[10]["fillPaints"].as_array_mut().unwrap();
+            style.push(image("new"));
+        };
+        assert_eq!(run(30, 31, &images), (0.75, Some("new".into()), 2));
+        // The style names the layer's variable by its library key.
+        let keyed = |n: &mut Vec<Json>| {
+            n[3]["key"] = json!("accent");
+            n[3]["version"] = json!("1:0");
+            n[10]["fillPaints"][0]["colorVar"]["value"]["alias"] =
+                json!({ "assetRef": { "key": "accent", "version": "1:0" } });
+        };
+        assert_eq!(run(30, 31, &keyed), (0.75, None, 2));
     }
 
     #[test]
