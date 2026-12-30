@@ -34,7 +34,7 @@ Original-image reads share `read_image` in `src/lib.rs`. `render::images` spends
 
 Budget failures use the existing `FigError` channel with the stable prefix `parse budget exceeded:`, a limit kind, its numeric ceiling and a next step. CLI calls fail; MCP returns `isError: true` with the text in `content`. Keep design contents out of error text. Panic catching and larger stacks do not replace these checks.
 
-This batch does not bound ZIP central-directory indexing before `canvas.fig` is selected, codec internals beyond their existing checks (including ruzstd's default window limit), every third-party decoder call made directly by library consumers, or later expansion/rendering/bundle work beyond the layer depth below. Caller-constructed `Value` trees bypass document parsing. Output JSON size and request transport size are separate concerns. Do not claim that this makes every MCP input crash-proof.
+This batch does not bound ZIP central-directory indexing before `canvas.fig` is selected, codec internals beyond their existing checks (including ruzstd's default window limit), every third-party decoder call made directly by library consumers, or later expansion/rendering/bundle work beyond the layer depth below and the [build limits](build-limits.md). Caller-constructed `Value` trees bypass document parsing. Output JSON size and request transport size are separate concerns. Do not claim that this makes every MCP input crash-proof.
 
 ## Layer depth
 
