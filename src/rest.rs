@@ -2374,6 +2374,13 @@ fn effect(e: &Json) -> Json {
         if e["blurOpType"].is_string() {
             out["blurType"] = e["blurOpType"].clone();
         }
+        if e["blurOpType"] == "PROGRESSIVE" {
+            for f in ["startRadius", "startOffset", "endOffset"] {
+                if !e[f].is_null() {
+                    out[f] = e[f].clone();
+                }
+            }
+        }
         return out;
     }
     for f in ["color", "blendMode", "offset"] {
@@ -4885,8 +4892,10 @@ mod tests {
         let a = |l: u32| json!({ "type": "VARIABLE_ALIAS", "id": format!("VariableID:1:{l}") });
         let shadow = json!({ "type": "DROP_SHADOW", "colorVar": var(1), "radiusVar": var(2),
             "spreadVar": var(3), "xVar": var(4), "yVar": var(5) });
-        // An unbound value has no alias. A second effect repeats a variable.
+        // An unbound value has no alias. A second effect repeats a variable. A blur that was a
+        // shadow can keep its offset's binding, which a blur does not have.
         let blur = json!({ "type": "FOREGROUND_BLUR", "blurOpType": "NORMAL", "radiusVar": var(2),
+            "xVar": var(4),
             "spreadVar": { "dataType": "FLOAT", "value": { "floatValue": 1.0 } } });
         assert_eq!(
             effect(&shadow)["boundVariables"],
@@ -4905,6 +4914,26 @@ mod tests {
             bound_variables(&k)["effects"],
             json!([a(1), a(2), a(3), a(4), a(5)])
         );
+    }
+
+    #[test]
+    fn a_progressive_blur_has_its_start_and_end() {
+        let blur = |op: &str| {
+            effect(
+                &json!({ "type": "BACKGROUND_BLUR", "blurOpType": op, "radius": 24.0,
+                "startRadius": 0.0, "startOffset": { "x": 0.5, "y": 0.25 },
+                "endOffset": { "x": 0.5, "y": 1.0 } }),
+            )
+        };
+        assert_eq!(
+            blur("PROGRESSIVE"),
+            json!({ "type": "BACKGROUND_BLUR", "visible": true, "radius": 24.0,
+                "blurType": "PROGRESSIVE", "startRadius": 0.0,
+                "startOffset": { "x": 0.5, "y": 0.25 }, "endOffset": { "x": 0.5, "y": 1.0 } })
+        );
+        assert!(blur("NORMAL").get("startRadius").is_none());
+        let bare = effect(&json!({ "type": "BACKGROUND_BLUR", "blurOpType": "PROGRESSIVE" }));
+        assert!(bare.get("startOffset").is_none());
     }
 
     #[test]
