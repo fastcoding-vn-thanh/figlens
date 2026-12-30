@@ -921,13 +921,25 @@ impl Builder<'_, '_> {
         let mut extended = false;
         let mut kept = Vec::new();
         for (i, e) in effects.as_array_mut().into_iter().flatten().enumerate() {
+            // A malformed offset has no place for a bound value.
+            if e.get("offset").is_some_and(|o| !o.is_object()) {
+                e["offset"] = Json::Null;
+            }
             for (var, path) in EFFECT_VARS {
+                let fits = |v: &Json| match var {
+                    "colorVar" => v.is_object(),
+                    _ => v.is_number(),
+                };
+                let stored = &at(k, "effects")[i];
                 let mut unread = false;
                 // Unlike a paint's, an effect's color holds its variable's alpha.
                 let value = resolve_value(&self.vars, &e[var], modes, 0, &mut unread);
-                if let Some(v) = value.filter(|v| v.is_object() == (var == "colorVar")) {
+                if let Some(v) = value.filter(fits) {
                     *path.iter().fold(&mut *e, |slot, f| &mut slot[*f]) = v;
-                } else if unread && self.same_variable(&e[var], &at(k, "effects")[i][var]) {
+                } else if unread
+                    && self.same_variable(&e[var], &stored[var])
+                    && fits(path.iter().fold(stored, |v, f| &v[*f]))
+                {
                     kept.push((i, path));
                 }
                 extended |= unread && var == "colorVar";
@@ -3625,6 +3637,64 @@ mod tests {
         let bound = effect(4.0, true);
         assert_eq!(run((30, 31), bound, 2.0), (first, [8.0; 4]));
         assert_eq!(run((30, 31), plain(), 2.0), (first, [2.0; 4]));
+    }
+
+    #[test]
+    fn a_malformed_effect_style_gives_only_values_of_the_right_type() {
+        let id = |l: u64| json!({ "sessionID": 1, "localID": l });
+        let bind = |l: u64| json!({ "dataType": "ALIAS", "value": { "alias": { "guid": id(l) } } });
+        let color = json!({ "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 });
+        // The layer in the instance stores `effect` too, so that an extended collection (mode 31)
+        // would keep its values. Variable 21 has `value`; 20 is a color.
+        let run = |effect: &Json, value: Json, mode: (u64, u64)| {
+            let mut nodes = extended_collections(mode.0, mode.1);
+            let data = json!({ "dataType": "FLOAT", "value": value });
+            let entries = [11, 12].map(|m| json!({ "modeID": id(m), "variableData": data }));
+            nodes.push(json!({ "guid": id(21), "type": "VARIABLE",
+                "parentIndex": { "guid": id(1), "position": "a" },
+                "variableSetID": { "guid": id(10) },
+                "variableDataValues": { "entries": entries } }));
+            nodes.push(
+                json!({ "guid": id(80), "type": "RECTANGLE", "styleType": "EFFECT",
+                "parentIndex": { "guid": id(1), "position": "b" }, "effects": [effect] }),
+            );
+            nodes[7]["effects"] = json!([effect]);
+            let own = &mut nodes[9]["symbolData"]["symbolOverrides"][0];
+            own.as_object_mut().unwrap().remove("fillPaints");
+            if let Some(var) = effect.get("colorVar") {
+                nodes[7]["fillPaints"][0]["colorVar"] = var.clone();
+            }
+            nodes[7]["styleIdForEffect"] = json!({ "guid": id(80) });
+            let message = kiwi(&json!({ "nodeChanges": nodes }), "");
+            let doc = super::nodes(&Tree::new(&message), "1:70");
+            doc["document"]["children"][0]["children"][0].clone()
+        };
+        for mode in [(10, 12), (30, 31)] {
+            for offset in [json!(3.0), json!("a"), json!([1.0])] {
+                let effect = json!({ "type": "DROP_SHADOW", "radius": 4.0, "color": color,
+                    "offset": offset, "xVar": bind(21) });
+                let layer = run(&effect, json!({ "floatValue": 9.0 }), mode);
+                let x = (mode.1 == 12).then(|| json!(9.0));
+                assert_eq!(layer["effects"][0]["offset"].get("x"), x.as_ref());
+            }
+            // A number without its value, a string, and a color bound to a number or a length to
+            // a color: the style's own values stay.
+            for (value, length, tint) in [
+                (json!({}), 21, 21),
+                (json!({ "floatValue": "a" }), 21, 21),
+                (json!({ "floatValue": 9.0 }), 20, 21),
+            ] {
+                let effect = json!({ "type": "DROP_SHADOW", "radius": 4.0, "color": color,
+                    "offset": { "x": 6.0, "y": 8.0 }, "xVar": bind(length),
+                    "radiusVar": bind(length), "colorVar": bind(tint) });
+                let layer = run(&effect, value, mode);
+                let e = &layer["effects"][0];
+                assert_eq!(e["radius"].as_f64(), Some(4.0));
+                assert_eq!(e["offset"]["x"].as_f64(), Some(6.0));
+                assert_eq!(e["color"]["r"].as_f64(), Some(1.0));
+                assert_eq!(layer["fills"][0]["color"]["r"].as_f64(), Some(0.125));
+            }
+        }
     }
 
     #[test]
