@@ -2,13 +2,13 @@
 
 Load this when changing what one `rest::build` may convert or copy: `nodes`, `inspect`, `export`, `bundle`, the preview, `compare` and `variables <node>` all go through it. Decoding limits and layer depth are in [parsing](parsing.md).
 
-The file stores a style's paints or a component's layers once, but a build copies them: into every layer, used text range, used vector region (rendering only) and section around an exported one (`_r.sectionFills`) that links the style, and into every instance of the component. The decoded-item limit counts them once, so before #313 and #318 files of 1 to 14 KB took MCP past 10 GB.
+The file stores a style's paints or effects, or a component's layers, once, but a build copies them: into every layer, used text range, used vector region (rendering only) and section around an exported one (`_r.sectionFills`) that links the style (effects: into every layer), and into every instance of the component. The decoded-item limit counts them once, so before #313 and #318 files of 1 to 14 KB took MCP past 10 GB.
 
 `rest::Limits` bounds one build:
 
 | Limit | Counted in | Default | Largest in 17 local files, each built whole |
 |---|---|---:|---:|
-| `style_paints`: paints copied from linked styles | `kiwi_bytes` | 128 MiB | 6 MB |
+| `style_copies`: paints and effects copied from linked styles | `kiwi_bytes` | 128 MiB | 6 MB |
 | `layer`: stored fields of one layer | `kiwi_bytes` | 128 MiB | 1 MB |
 | `held`: what the build holds at once: layers, instance expansion, variables | `heap_bytes` | 2 GiB | 833 MB, or 1,687 MB with render input |
 | `expand_work`: steps expanding instances | `Bounds::work` | 128 million | 11.7 million |
@@ -17,7 +17,7 @@ The file stores a style's paints or a component's layers once, but a build copie
 Past a limit the build stops and the item fails with `parse_budget_exceeded`, like a too-deep one: MCP keeps serving and `--frames` reports the item and continues. Pi, OpenCode and OMP receive that MCP error through their discovered tools and need no change. `nodes --compact` keeps its own, lower expansion limits.
 
 - `kiwi_bytes` estimates the stored fields, `heap_bytes` the memory of the JSON built from them. Do not bound the sum over all layers in `kiwi_bytes`: an empty paint is 48 bytes there and about 700 in memory, so the largest real file (450 MB) and a file that needs 10 GB (686 MB) are too close.
-- Charge every new copy of a style's paints with `Builder::charge` before `to_json`. Read any other stored node or value with `Builder::stored` or `read`, or call `fits` first when a helper converts it, even for one field: they check the layer limit and measure a large value against what is left of `held`. Check only what is converted: measuring the whole frame around a component once per instance took minutes and refused files that build in 200 MB.
+- Copy a style's paints or effects with `Builder::style_copy`, which charges them before `to_json`. Read any other stored node or value with `Builder::stored` or `read`, or call `fits` first when a helper converts it, even for one field: they check the layer limit and measure a large value against what is left of `held`. Check only what is converted: measuring the whole frame around a component once per instance took minutes and refused files that build in 200 MB.
 - Count what a build keeps with `Builder::hold`, and `release` it when it is dropped. A finished node counts whole; its stored fields, and those of the selected layer's parent, count until its children are done. The variables count for the whole build.
 - While its layers expand, a nested instance keeps a copy of all overrides around it (`Expander::hold_patches`), also those that match no layer. `Expander::spend_held` refuses a copy before it is made when the most it could take (`HEAP_PER_BYTE` times the estimate, twice for plain strings) is more than what is left. A component's text counts only where a property can set it and the instance assigns one.
 - Only `inspect --images` and bundles build a whole file with render input (`_r`); the largest single page takes 367 MB that way. So `held` leaves the largest known file 1.27 times its size there and 2.6 times elsewhere: measure both before lowering it.

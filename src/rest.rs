@@ -291,8 +291,9 @@ pub(crate) fn style_id(tree: &Tree, styles: &Styles, r: &Json) -> Option<String>
 /// whose JSON needs gigabytes.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// `expand::kiwi_bytes` of the paints copied from linked styles, all layers together.
-    style_paints: usize,
+    /// `expand::kiwi_bytes` of the paints and effects copied from linked styles, all layers
+    /// together.
+    style_copies: usize,
     /// `expand::kiwi_bytes` of the stored fields of one layer.
     layer: usize,
     /// `expand::heap_bytes` of the JSON all layers hold at once, expanded ones included.
@@ -303,7 +304,7 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits {
-    style_paints: 128 * 1024 * 1024,
+    style_copies: 128 * 1024 * 1024,
     layer: 128 * 1024 * 1024,
     held: 2 * 1024 * 1024 * 1024,
     expand_work: 128_000_000,
@@ -729,6 +730,17 @@ fn resolve(
     depth: u8,
     unread: &mut bool,
 ) -> Option<Json> {
+    resolve_value(vars, binding, modes, depth, unread).filter(Json::is_object)
+}
+
+/// `resolve` for a color or number variable.
+fn resolve_value(
+    vars: &Vars,
+    binding: &Json,
+    modes: &Modes,
+    depth: u8,
+    unread: &mut bool,
+) -> Option<Json> {
     if depth > 16 {
         return None;
     }
@@ -757,8 +769,9 @@ fn resolve(
                 .iter()
                 .find(|e| guid(&e["modeID"]).as_ref() == Some(&mode))?["variableData"];
             match data["dataType"].as_str()? {
-                "ALIAS" => resolve(vars, data, modes, depth + 1, unread),
+                "ALIAS" => resolve_value(vars, data, modes, depth + 1, unread),
                 "COLOR" => Some(data["value"]["colorValue"].clone()),
+                "FLOAT" => Some(data["value"]["floatValue"].clone()),
                 _ => None,
             }
         })
@@ -791,6 +804,15 @@ fn bind_paints(vars: &Vars, paints: Option<&mut Json>, modes: &Modes) -> bool {
     unread
 }
 
+/// An effect's variable bindings, each with the place of the value it sets.
+const EFFECT_VARS: [(&str, &[&str]); 5] = [
+    ("colorVar", &["color"]),
+    ("radiusVar", &["radius"]),
+    ("spreadVar", &["spread"]),
+    ("xVar", &["offset", "x"]),
+    ("yVar", &["offset", "y"]),
+];
+
 struct Builder<'t, 'a> {
     tree: &'t Tree<'a>,
     ex: Expansion,
@@ -803,7 +825,7 @@ struct Builder<'t, 'a> {
     /// Stored node id → REST `devStatus`.
     dev_status: HashMap<String, Json>,
     limits: Limits,
-    /// Charged to `limits.style_paints` so far.
+    /// Charged to `limits.style_copies` so far.
     copied: Cell<usize>,
     /// `heap_bytes` of the expansion, the finished layers and the fields of those being built.
     held: Cell<usize>,
@@ -1035,18 +1057,23 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// A copy of the `field` of the style `id`, counted first; `None` without one or past the limit.
+    fn style_copy(&self, id: &str, field: &str) -> Option<Json> {
+        let value = self.tree.nodes[id].get(field)?;
+        let (copied, limit) = (self.copied.get(), self.limits.style_copies);
+        let bytes = self.charge(value, limit - copied, || {
+            too_large("estimated bytes copied from linked styles", limit)
+        })?;
+        self.copied.set(copied + bytes);
+        Some(to_json(value))
+    }
+
     /// The paints of the `kind` style in `refs` (`style_refs`), resolved in `modes`; `None` without
     /// that style. A color that an extended collection decides comes from the `stored` paint at the
     /// same place if it binds the same variables, as only that one can have its value.
     fn style_paints(&self, refs: &Obj, kind: &str, modes: &Modes, stored: &Json) -> Option<Json> {
         let id = refs.get(kind)?.as_str()?;
-        let paints = self.tree.nodes[id].get("fillPaints")?;
-        let (copied, limit) = (self.copied.get(), self.limits.style_paints);
-        let bytes = self.charge(paints, limit - copied, || {
-            too_large("estimated bytes copied from linked color styles", limit)
-        })?;
-        self.copied.set(copied + bytes);
-        let mut paints = to_json(paints);
+        let mut paints = self.style_copy(id, "fillPaints")?;
         bind_paints(&self.vars, Some(&mut paints), modes);
         let kept = |new: &Json, old: &Json| {
             let mut unread = false;
@@ -1071,6 +1098,55 @@ impl Builder<'_, '_> {
             }
         }
         Some(paints)
+    }
+
+    /// Copies the effects of the effect style `k` applies into it, as `apply_paint_styles` does
+    /// for paints. Inside a K-scaled instance their lengths take the node's `scale`. True when an
+    /// extended collection decides one of their colors.
+    fn apply_effect_style(&self, k: &mut Obj, modes: &Modes, scale: f64) -> bool {
+        let Some(mut effects) = self
+            .style_refs(k)
+            .get("effect")
+            .and_then(Json::as_str)
+            .and_then(|id| self.style_copy(id, "effects"))
+        else {
+            return false;
+        };
+        let mut extended = false;
+        let mut kept = Vec::new();
+        for (i, e) in effects.as_array_mut().into_iter().flatten().enumerate() {
+            // A malformed offset has no place for a bound value.
+            if e.get("offset").is_some_and(|o| !o.is_object()) {
+                e["offset"] = Json::Null;
+            }
+            for (var, path) in EFFECT_VARS {
+                let fits = |v: &Json| match var {
+                    "colorVar" => v.is_object(),
+                    _ => v.is_number(),
+                };
+                let stored = &at(k, "effects")[i];
+                let mut unread = false;
+                // Unlike a paint's, an effect's color holds its variable's alpha.
+                let value = resolve_value(&self.vars, &e[var], modes, 0, &mut unread);
+                if let Some(v) = value.filter(fits) {
+                    *path.iter().fold(&mut *e, |slot, f| &mut slot[*f]) = v;
+                } else if unread
+                    && self.same_variable(&e[var], &stored[var])
+                    && fits(path.iter().fold(stored, |v, f| &v[*f]))
+                {
+                    kept.push((i, path));
+                }
+                extended |= unread && var == "colorVar";
+            }
+        }
+        // The stored values are at `scale` already.
+        effects = scaled("effects", effects, scale);
+        for (i, path) in kept {
+            let old = path.iter().fold(&at(k, "effects")[i], |v, f| &v[*f]);
+            *path.iter().fold(&mut effects[i], |slot, f| &mut slot[*f]) = old.clone();
+        }
+        k.insert("effects".into(), effects);
+        extended
     }
 
     /// Whether two bindings name one variable, by its guid or by its library key.
@@ -1228,6 +1304,8 @@ impl Builder<'_, '_> {
         let mut kiwi = kiwi;
         let modes = with_modes(&self.vars, at(&kiwi, "variableModeBySetMap"), modes);
         self.apply_paint_styles(&mut kiwi, &modes);
+        let scale = self.ex.nodes.get(id).map_or(1.0, |e| e.scale);
+        let extended_effect = self.apply_effect_style(&mut kiwi, &modes, scale);
         let own_fields = object_bytes(&kiwi);
         if !self.hold(own_fields) {
             return Json::Null;
@@ -1236,6 +1314,7 @@ impl Builder<'_, '_> {
         // instance they are the main component's, so they are resolved again here.
         let mut kept_color = false;
         if self.ex.nodes.contains_key(id) {
+            kept_color = extended_effect;
             for f in ["fillPaints", "strokePaints"] {
                 kept_color |= bind_paints(&self.vars, kiwi.get_mut(f), &modes);
             }
@@ -1321,7 +1400,6 @@ impl Builder<'_, '_> {
             }
         }
         if kind == "TEXT" {
-            let scale = self.ex.nodes.get(id).map_or(1.0, |e| e.scale);
             self.text_overrides(&kiwi, scale, &mut out);
         }
         let mut styles = self.style_refs(&kiwi);
@@ -3268,6 +3346,7 @@ mod tests {
             more.push(("parentIndex", object(vec![("guid", id(parent))])));
             object(more)
         };
+        let linked_effect = || ("styleIdForEffect", object(vec![("guid", id(11))]));
         let rows = || {
             let row = |l| object(vec![("styleID", K::UInt(l)), linked("styleIdForFill")]);
             K::Array(vec![row(1), row(2), row(3)])
@@ -3320,6 +3399,8 @@ mod tests {
             ("1:6", node("SYMBOL", 0, vec![])),
             ("1:7", node("RECTANGLE", 6, fill())),
             ("1:9", style),
+            ("1:10", node("RECTANGLE", 0, vec![linked_effect()])),
+            ("1:11", object(vec![("effects", K::Array(vec![paint()]))])),
         ];
         let children = [
             ("1:1", vec!["1:2"]),
@@ -3354,8 +3435,8 @@ mod tests {
             ("1:2", false, 5),
             ("1:2", true, 7),
         ] {
-            let limits = |style_paints| Limits {
-                style_paints,
+            let limits = |style_copies| Limits {
+                style_copies,
                 ..LIMITS
             };
             let enough = copies * paints;
@@ -3363,10 +3444,19 @@ mod tests {
             if enough > 0 {
                 let (kind, text) = error(root, render, limits(enough - 1)).unwrap();
                 assert_eq!(kind, crate::ErrorKind::ParseBudget);
-                assert!(text.contains("copied from linked color styles"), "{text}");
+                assert!(text.contains("copied from linked styles"), "{text}");
                 // The last copy meets a limit the others used up exactly.
                 assert!(error(root, render, limits(enough - paints)).is_some());
             }
+        }
+        // An effect style's effects count the same.
+        let enough = bytes(tree.nodes["1:11"].get("effects").unwrap());
+        for (style_copies, fits) in [(enough, true), (enough - 1, false)] {
+            let limits = Limits {
+                style_copies,
+                ..LIMITS
+            };
+            assert_eq!(error("1:10", false, limits).is_none(), fits);
         }
         // One layer's stored fields: its own, those an instance reads from its main component,
         // and those of the section an exported one is in.
@@ -3558,11 +3648,23 @@ mod tests {
             ("symbolID", local(5)),
             ("symbolOverrides", K::Array(vec![over])),
         ]);
+        let shadow = stored(vec![("name", long())]);
         let changes: Changes = vec![
             ("1:1".into(), change("FRAME", vec![("name", long())])),
             ("1:2".into(), change("FRAME", vec![("unread", empty())])),
             ("1:3".into(), change("TEXT", vec![("textData", text)])),
             ("1:4".into(), change("INSTANCE", vec![("symbolData", data)])),
+            (
+                "1:7".into(),
+                change(
+                    "RECTANGLE",
+                    vec![("styleIdForEffect", stored(vec![("guid", local(8))]))],
+                ),
+            ),
+            (
+                "1:8".into(),
+                change("RECTANGLE", vec![("effects", K::Array(vec![shadow]))]),
+            ),
             ("4:1".into(), change("FRAME", vec![])),
             ("4:2".into(), instance(5)),
             ("4:3".into(), instance(5)),
@@ -3583,6 +3685,9 @@ mod tests {
             // Two rows, in the stored fields, the renderer's input and the finished table.
             let text = held_by(tree, "1:3", false);
             assert!((6 * SIZE..7 * SIZE).contains(&text), "{text}");
+            // A copy of a linked style's effects is one of the layer's fields; the style is also
+            // measured when its name is read.
+            assert!(held_by(tree, "1:7", false) > 2 * SIZE);
             // The expansion stays beside the document built from it.
             let bounds = || Bounds {
                 work: LIMITS.expand_work,
@@ -4262,6 +4367,228 @@ mod tests {
         assert_eq!(run(30, 31), (0.75, noted.clone()));
         assert_eq!(run(50, 51), (0.75, noted), "through another extension");
         assert_eq!(run(10, 12), (0.25, vec![]), "the collection's own mode");
+    }
+
+    #[test]
+    fn the_effects_of_a_linked_style_win_over_the_stored_ones() {
+        let id = |l: u64| json!({ "sessionID": 1, "localID": l });
+        let effect = |r: f64, bound: bool| {
+            let mut e = json!({ "type": "DROP_SHADOW", "radius": 4.0,
+                "spread": 2.0, "offset": { "x": 6.0, "y": 8.0 },
+                "color": { "r": r, "g": 0.0, "b": 0.0, "a": 0.5 } });
+            if bound {
+                e["colorVar"] = json!({ "dataType": "ALIAS",
+                    "value": { "alias": { "guid": id(20) } } });
+            }
+            json!([e])
+        };
+        // The layer in the main and the instance's override of it both store 0.75. The color
+        // variable is 0.125 in mode 11 and 0.25 in mode 12.
+        let run = |mode: (u64, u64), stored: Json, style: Option<Json>, factor: f64| {
+            let mut nodes = extended_collections(mode.0, mode.1);
+            let link = json!({ "guid": id(80) });
+            for layer in [7, 9] {
+                let o = match layer {
+                    7 => &mut nodes[7],
+                    _ => &mut nodes[9]["symbolData"]["symbolOverrides"][0],
+                };
+                o.as_object_mut().unwrap().remove("fillPaints");
+                o["effects"] = stored.clone();
+                o["styleIdForEffect"] = link.clone();
+            }
+            nodes[9]["symbolData"]["uniformScaleFactor"] = json!(factor);
+            if let Some(effects) = style {
+                nodes.push(
+                    json!({ "guid": id(80), "type": "RECTANGLE", "styleType": "EFFECT",
+                    "parentIndex": { "guid": id(1), "position": "b" }, "effects": effects }),
+                );
+            }
+            let message = kiwi(&json!({ "nodeChanges": nodes }), "");
+            let tree = Tree::new(&message);
+            let direct = super::nodes(&tree, "1:61")["document"]["effects"].clone();
+            let doc = render_nodes(&tree, "1:70");
+            let layer = &doc["document"]["children"][0]["children"][0];
+            assert_eq!(
+                layer["_r"]["effects"].as_array().map(Vec::len),
+                layer["effects"].as_array().map(Vec::len),
+                "the renderer reads the same effects"
+            );
+            let features: Vec<_> = doc["_figlens"]["handoffDiagnostics"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| i["feature"].as_str().unwrap().to_owned())
+                .collect();
+            (direct, layer["effects"].clone(), features)
+        };
+        let color = |e: &Json| {
+            let c = &e[0]["color"];
+            (c["r"].as_f64().unwrap(), c["a"].as_f64().unwrap())
+        };
+        let (theme, extended) = ((10, 12), (30, 31));
+
+        let (direct, inner, _) = run(theme, effect(0.75, true), Some(effect(1.0, false)), 1.0);
+        assert_eq!([color(&direct), color(&inner)], [(1.0, 0.5); 2]);
+        assert!(inner[0]["boundVariables"].is_null(), "the style binds none");
+        // Without a stored effect, and with a style that has none.
+        let (direct, inner, _) = run(theme, json!([]), Some(effect(1.0, false)), 1.0);
+        assert_eq!([color(&direct), color(&inner)], [(1.0, 0.5); 2]);
+        let (direct, inner, _) = run(theme, effect(0.75, false), Some(json!([])), 1.0);
+        assert_eq!([direct, inner], [json!([]), json!([])]);
+        // A style this file does not hold leaves the stored effects.
+        let (direct, inner, _) = run(theme, effect(0.75, false), None, 1.0);
+        assert_eq!([color(&direct), color(&inner)], [(0.75, 0.5); 2]);
+
+        // Lengths follow the instance's scale.
+        let (direct, inner, _) = run(theme, effect(0.75, false), Some(effect(1.0, false)), 2.0);
+        for (e, k) in [(direct, 1.0), (inner, 2.0)] {
+            assert_eq!(e[0]["radius"].as_f64(), Some(4.0 * k));
+            assert_eq!(e[0]["spread"].as_f64(), Some(2.0 * k));
+            assert_eq!(e[0]["offset"]["y"].as_f64(), Some(8.0 * k));
+        }
+
+        // A bound color and its alpha are those of the mode where the layer is.
+        let (direct, inner, features) =
+            run(theme, effect(0.75, false), Some(effect(1.0, true)), 1.0);
+        assert_eq!([color(&direct), color(&inner)], [(0.125, 1.0), (0.25, 1.0)]);
+        assert!(inner[0]["boundVariables"]["color"].is_object());
+        assert!(features.is_empty());
+        // An extended collection's own value is unread: the stored color stays if it binds the
+        // same variable, else the style's does, and the response says so.
+        for (bound, expected) in [(true, 0.75), (false, 1.0)] {
+            let (_, inner, features) =
+                run(extended, effect(0.75, bound), Some(effect(1.0, true)), 1.0);
+            assert_eq!(color(&inner), (expected, 0.5));
+            assert_eq!(
+                features,
+                ["extendedCollectionColors", "extendedCollections"]
+            );
+        }
+    }
+
+    #[test]
+    fn the_bound_lengths_of_an_effect_style_follow_the_mode_of_the_layer() {
+        let id = |l: u64| json!({ "sessionID": 1, "localID": l });
+        // Variables 21 to 24 are their id in mode 11 and ten times that in mode 12.
+        let effect = |v: f64, bound: bool| {
+            let mut e = json!({ "type": "DROP_SHADOW", "radius": v, "spread": v,
+                "offset": { "x": v, "y": v } });
+            for (var, l) in ["radiusVar", "spreadVar", "xVar", "yVar"].iter().zip(21..) {
+                if bound {
+                    e[*var] = json!({ "dataType": "ALIAS",
+                        "value": { "alias": { "guid": id(l) } } });
+                }
+            }
+            json!([e])
+        };
+        let run = |mode: (u64, u64), stored: Json, factor: f64| {
+            let mut nodes = extended_collections(mode.0, mode.1);
+            for l in 21..25u64 {
+                let value = |m: u64, v: f64| {
+                    json!({ "modeID": id(m), "variableData": { "dataType": "FLOAT",
+                        "value": { "floatValue": v } } })
+                };
+                let values = [value(11, l as f64), value(12, 10.0 * l as f64)];
+                nodes.push(json!({ "guid": id(l), "type": "VARIABLE",
+                    "parentIndex": { "guid": id(1), "position": "a" },
+                    "variableSetID": { "guid": id(10) },
+                    "variableDataValues": { "entries": values } }));
+            }
+            nodes.push(
+                json!({ "guid": id(80), "type": "RECTANGLE", "styleType": "EFFECT",
+                "parentIndex": { "guid": id(1), "position": "b" }, "effects": effect(1.0, true) }),
+            );
+            nodes[7]["effects"] = stored;
+            nodes[7]["styleIdForEffect"] = json!({ "guid": id(80) });
+            nodes[9]["symbolData"]["uniformScaleFactor"] = json!(factor);
+            let message = kiwi(&json!({ "nodeChanges": nodes }), "");
+            let tree = Tree::new(&message);
+            let lengths = |n: &Json| {
+                let e = &n["effects"][0];
+                let list = [
+                    &e["radius"],
+                    &e["spread"],
+                    &e["offset"]["x"],
+                    &e["offset"]["y"],
+                ];
+                list.map(|v| v.as_f64().unwrap())
+            };
+            let main = super::nodes(&tree, "1:61");
+            let frame = super::nodes(&tree, "1:70");
+            (
+                lengths(&main["document"]),
+                lengths(&frame["document"]["children"][0]["children"][0]),
+            )
+        };
+        let first = [21.0, 22.0, 23.0, 24.0];
+        let second = first.map(|v| 10.0 * v);
+        let plain = || effect(4.0, false);
+        assert_eq!(run((10, 12), plain(), 1.0), (first, second));
+        let doubled = second.map(|v| 2.0 * v);
+        assert_eq!(run((10, 12), plain(), 2.0), (first, doubled));
+        // An extended collection's own value is unread: the stored length stays, at the
+        // instance's scale, if it binds the same variable, else the style's does.
+        let bound = effect(4.0, true);
+        assert_eq!(run((30, 31), bound, 2.0), (first, [8.0; 4]));
+        assert_eq!(run((30, 31), plain(), 2.0), (first, [2.0; 4]));
+    }
+
+    #[test]
+    fn a_malformed_effect_style_gives_only_values_of_the_right_type() {
+        let id = |l: u64| json!({ "sessionID": 1, "localID": l });
+        let bind = |l: u64| json!({ "dataType": "ALIAS", "value": { "alias": { "guid": id(l) } } });
+        let color = json!({ "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 });
+        // The layer in the instance stores `effect` too, so that an extended collection (mode 31)
+        // would keep its values. Variable 21 has `value`; 20 is a color.
+        let run = |effect: &Json, value: Json, mode: (u64, u64)| {
+            let mut nodes = extended_collections(mode.0, mode.1);
+            let data = json!({ "dataType": "FLOAT", "value": value });
+            let entries = [11, 12].map(|m| json!({ "modeID": id(m), "variableData": data }));
+            nodes.push(json!({ "guid": id(21), "type": "VARIABLE",
+                "parentIndex": { "guid": id(1), "position": "a" },
+                "variableSetID": { "guid": id(10) },
+                "variableDataValues": { "entries": entries } }));
+            nodes.push(
+                json!({ "guid": id(80), "type": "RECTANGLE", "styleType": "EFFECT",
+                "parentIndex": { "guid": id(1), "position": "b" }, "effects": [effect] }),
+            );
+            nodes[7]["effects"] = json!([effect]);
+            let own = &mut nodes[9]["symbolData"]["symbolOverrides"][0];
+            own.as_object_mut().unwrap().remove("fillPaints");
+            if let Some(var) = effect.get("colorVar") {
+                nodes[7]["fillPaints"][0]["colorVar"] = var.clone();
+            }
+            nodes[7]["styleIdForEffect"] = json!({ "guid": id(80) });
+            let message = kiwi(&json!({ "nodeChanges": nodes }), "");
+            let doc = super::nodes(&Tree::new(&message), "1:70");
+            doc["document"]["children"][0]["children"][0].clone()
+        };
+        for mode in [(10, 12), (30, 31)] {
+            for offset in [json!(3.0), json!("a"), json!([1.0])] {
+                let effect = json!({ "type": "DROP_SHADOW", "radius": 4.0, "color": color,
+                    "offset": offset, "xVar": bind(21) });
+                let layer = run(&effect, json!({ "floatValue": 9.0 }), mode);
+                let x = (mode.1 == 12).then(|| json!(9.0));
+                assert_eq!(layer["effects"][0]["offset"].get("x"), x.as_ref());
+            }
+            // A number without its value, a string, and a color bound to a number or a length to
+            // a color: the style's own values stay.
+            for (value, length, tint) in [
+                (json!({}), 21, 21),
+                (json!({ "floatValue": "a" }), 21, 21),
+                (json!({ "floatValue": 9.0 }), 20, 21),
+            ] {
+                let effect = json!({ "type": "DROP_SHADOW", "radius": 4.0, "color": color,
+                    "offset": { "x": 6.0, "y": 8.0 }, "xVar": bind(length),
+                    "radiusVar": bind(length), "colorVar": bind(tint) });
+                let layer = run(&effect, value, mode);
+                let e = &layer["effects"][0];
+                assert_eq!(e["radius"].as_f64(), Some(4.0));
+                assert_eq!(e["offset"]["x"].as_f64(), Some(6.0));
+                assert_eq!(e["color"]["r"].as_f64(), Some(1.0));
+                assert_eq!(layer["fills"][0]["color"]["r"].as_f64(), Some(0.125));
+            }
+        }
     }
 
     #[test]
