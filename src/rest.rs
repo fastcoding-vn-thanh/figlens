@@ -804,13 +804,13 @@ fn bind_paints(vars: &Vars, paints: Option<&mut Json>, modes: &Modes) -> bool {
     unread
 }
 
-/// An effect's variable bindings, each with the place of the value it sets.
-const EFFECT_VARS: [(&str, &[&str]); 5] = [
-    ("colorVar", &["color"]),
-    ("radiusVar", &["radius"]),
-    ("spreadVar", &["spread"]),
-    ("xVar", &["offset", "x"]),
-    ("yVar", &["offset", "y"]),
+/// An effect's variable bindings, each with its REST name and the place of the value it sets.
+pub(crate) const EFFECT_VARS: [(&str, &str, &[&str]); 5] = [
+    ("colorVar", "color", &["color"]),
+    ("radiusVar", "radius", &["radius"]),
+    ("spreadVar", "spread", &["spread"]),
+    ("xVar", "offsetX", &["offset", "x"]),
+    ("yVar", "offsetY", &["offset", "y"]),
 ];
 
 struct Builder<'t, 'a> {
@@ -1119,7 +1119,7 @@ impl Builder<'_, '_> {
             if e.get("offset").is_some_and(|o| !o.is_object()) {
                 e["offset"] = Json::Null;
             }
-            for (var, path) in EFFECT_VARS {
+            for (var, _, path) in EFFECT_VARS {
                 let fits = |v: &Json| match var {
                     "colorVar" => v.is_object(),
                     _ => v.is_number(),
@@ -2204,14 +2204,17 @@ pub(crate) fn alias(binding: &Json) -> Option<Json> {
     Some(json!({ "type": "VARIABLE_ALIAS", "id": id }))
 }
 
-/// Aliases bound anywhere in a paint list (solid colors and gradient stops), each once.
+/// Aliases bound anywhere in a paint or effect list (colors, gradient stops, an effect's lengths),
+/// each once.
 fn paint_aliases(list: Option<&Json>) -> Vec<Json> {
     let mut out: Vec<Json> = Vec::new();
     // A set keeps thousands of distinct aliases linear; `out` keeps first-seen order.
     let mut seen = std::collections::HashSet::new();
     for p in list.and_then(Json::as_array).into_iter().flatten() {
         let stops = p["stopsVar"].as_array().into_iter().flatten();
-        for a in std::iter::once(&p["colorVar"])
+        for a in EFFECT_VARS
+            .iter()
+            .map(|(var, ..)| &p[*var])
             .chain(stops.map(|s| &s["colorVar"]))
             .filter_map(alias)
         {
@@ -2329,7 +2332,19 @@ fn effect(e: &Json) -> Json {
     };
     let mut out =
         json!({ "type": kind, "visible": e["visible"] != json!(false), "radius": e["radius"] });
-    if kind.ends_with("_BLUR") {
+    let blur = kind.ends_with("_BLUR");
+    let bound: Obj = EFFECT_VARS
+        .iter()
+        .filter(|(_, name, _)| !blur || *name == "radius")
+        .filter_map(|(var, name, _)| Some(((*name).to_owned(), alias(&e[*var])?)))
+        .collect();
+    if !bound.is_empty() {
+        out["boundVariables"] = Json::Object(bound);
+    }
+    if blur {
+        if e["blurOpType"].is_string() {
+            out["blurType"] = e["blurOpType"].clone();
+        }
         return out;
     }
     for f in ["color", "blendMode", "offset"] {
@@ -2340,9 +2355,6 @@ fn effect(e: &Json) -> Json {
     }
     if kind == "DROP_SHADOW" {
         out["showShadowBehindNode"] = json!(e["showShadowBehindNode"] == json!(true));
-    }
-    if let Some(a) = alias(&e["colorVar"]) {
-        out["boundVariables"] = json!({ "color": a });
     }
     out
 }
@@ -4835,6 +4847,34 @@ mod tests {
                 shadow.get("showShadowBehindNode")
             ),
             (&json!("LAYER_BLUR"), None, None)
+        );
+    }
+
+    #[test]
+    fn each_bound_value_of_an_effect_is_listed_on_it_and_on_the_node() {
+        let var = |l: u32| json!({ "dataType": "ALIAS", "value": { "alias": { "guid": { "sessionID": 1, "localID": l } } } });
+        let a = |l: u32| json!({ "type": "VARIABLE_ALIAS", "id": format!("VariableID:1:{l}") });
+        let shadow = json!({ "type": "DROP_SHADOW", "colorVar": var(1), "radiusVar": var(2),
+            "spreadVar": var(3), "xVar": var(4), "yVar": var(5) });
+        // An unbound value has no alias. A second effect repeats a variable.
+        let blur = json!({ "type": "FOREGROUND_BLUR", "blurOpType": "NORMAL", "radiusVar": var(2),
+            "spreadVar": { "dataType": "FLOAT", "value": { "floatValue": 1.0 } } });
+        assert_eq!(
+            effect(&shadow)["boundVariables"],
+            json!({ "color": a(1), "radius": a(2), "spread": a(3), "offsetX": a(4), "offsetY": a(5) })
+        );
+        let out = effect(&blur);
+        assert_eq!(out["boundVariables"], json!({ "radius": a(2) }));
+        assert_eq!(out["blurType"], "NORMAL");
+        assert!(
+            effect(&json!({ "type": "BACKGROUND_BLUR" }))
+                .get("blurType")
+                .is_none()
+        );
+        let k = obj(json!({ "effects": [shadow, blur] }));
+        assert_eq!(
+            bound_variables(&k)["effects"],
+            json!([a(1), a(2), a(3), a(4), a(5)])
         );
     }
 
